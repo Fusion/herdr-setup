@@ -173,8 +173,9 @@ export default class PaneChat extends View {
         this.path = d.path; this.cursor = 0; this.state = newState();
         if (again) ({ harness, d } = await this.read());
       }
-      const had = this.error;
+      const had = this.error || this.waiting !== d.waiting;
       this.error = null;
+      this.waiting = d.waiting; // feed.py: no log yet; path "" until it appears, then the path change starts over
       if (d.cursor === this.cursor) return Boolean(had) || this.pendingChanged;
       if (harness === "hermes") feedHermes(this.state, d.rows);
       else feed(this.state, d.chunk, harness === "codex" ? applyCodex : undefined);
@@ -491,7 +492,7 @@ export default class PaneChat extends View {
         }))
         .child(v_flex().id("panechat-rows").gap(10).on_size_change((_s, cx) => this.follow(cx)) // new rows, a row growing
           .children(rows.length ? rows.map((r) => this.row(t, r))
-            : [div().text_color(t.dim).child(this.error ?? (this.path ? "No messages yet." : "Finding the session…"))]))
+            : [div().text_color(t.dim).child(this.error ?? (this.waiting ? `Waiting for the first message (${this.waiting}).` : this.path ? "No messages yet." : "Finding the session…"))]))
         .child(div().id("panechat-end").h(1)))
       .when(Boolean(this.unseen && !this.stick), (el) => el.child(h_flex().justify_center().py(2).child(
         this.button(t, "pc-new", "↓ new", t.accent ?? t.working, false, "Jump to the newest message",

@@ -25,7 +25,7 @@
               "id": "spaces",
               "type": "block",
               "content": {
-                "mod": "spaces"
+                "mod": "spaces-panechat"
               },
               "size": {
                 "weight": 1
@@ -89,7 +89,7 @@
               "id": "tabs",
               "type": "block",
               "content": {
-                "mod": "tabs"
+                "mod": "tabs-panechat"
               },
               "size": {
                 "weight": 1
@@ -178,7 +178,7 @@
                       "id": "changes",
                       "type": "block",
                       "content": {
-                        "mod": "changes"
+                        "mod": "changes-panechat"
                       }
                     }
                   ],
@@ -200,7 +200,7 @@
           "id": "status",
           "type": "block",
           "content": {
-            "mod": "workspace-status"
+            "mod": "workspace-status-panechat"
           },
           "size": {
             "px": 28

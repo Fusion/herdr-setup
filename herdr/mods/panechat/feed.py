@@ -5,6 +5,7 @@ passes this file's text with exec's `on`, so nothing is installed there). Stdlib
 (sink2-lv has 3.8). Prints one JSON object:
   claude/codex: {"path", "cursor": byte offset, "chunk": complete jsonl lines}
   hermes:       {"path", "cursor": last message id, "rows": [message rows]}
+  no log yet:   {"path": "", "cursor": 0, "chunk": "", "rows": [], "waiting": why}; a later read finds it
 cursor 0 = first read: the last FIRST bytes (jsonl) or LAST messages (hermes).
 Links (see ~/Tmp/the-muse/data/panechat/probe.md §5):
   claude  pid -> ~/.claude/sessions/<pid>.json {sessionId, cwd} -> ~/.claude/projects/<cwd>/<sid>.jsonl
@@ -17,6 +18,10 @@ import glob, json, os, re, sqlite3, subprocess, sys, time
 HOME = os.path.expanduser("~")
 FIRST = 2000000  # ponytail: open with the last ~2 MB; older history stays in the terminal
 LAST = 400
+
+
+class Waiting(Exception):
+    """The agent has no log yet (a new session writes one on its first message): nothing to show yet."""
 
 
 def ps(pid, field):
@@ -41,8 +46,14 @@ def cwd_of(pid):
 
 
 def claude(pid):
-    s = json.load(open("%s/.claude/sessions/%s.json" % (HOME, pid)))
-    return "%s/.claude/projects/%s/%s.jsonl" % (HOME, re.sub(r"[^A-Za-z0-9]", "-", s["cwd"]), s["sessionId"])
+    link = "%s/.claude/sessions/%s.json" % (HOME, pid)
+    if not os.path.exists(link):
+        raise Waiting("Claude has not registered its session yet")
+    s = json.load(open(link))
+    path = "%s/.claude/projects/%s/%s.jsonl" % (HOME, re.sub(r"[^A-Za-z0-9]", "-", s["cwd"]), s["sessionId"])
+    if not os.path.exists(path):
+        raise Waiting("Claude writes its transcript on the first message")
+    return path
 
 
 def codex(pid):
@@ -53,7 +64,7 @@ def codex(pid):
             meta = json.loads(fh.readline() or "{}").get("payload") or {}
         if meta.get("cwd") == cwd:
             return f
-    raise SystemExit(json.dumps({"error": "no Codex session yet in %s (it writes one on the first message)" % cwd}))
+    raise Waiting("Codex writes its session on the first message")
 
 
 def tail(path, cursor):
@@ -72,8 +83,10 @@ def tail(path, cursor):
 def hermes(pid, cursor):
     tty = ps(pid, "tty").replace("/dev/", "")
     link = "%s/.hermes/terminal-sessions/tty-dev-%s" % (HOME, tty)
-    if not tty or not os.path.exists(link):
-        raise SystemExit(json.dumps({"error": "no Hermes session for tty %s" % (tty or "?")}))
+    if not tty or tty == "??":
+        raise SystemExit(json.dumps({"error": "Hermes pid %s has no tty" % pid}))
+    if not os.path.exists(link):
+        raise Waiting("Hermes has not started its session yet")
     sid = json.load(open(link))["session_id"]
     q = ("SELECT id, role, content, tool_calls, tool_call_id, tool_name, timestamp FROM messages"
          " WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id")
@@ -89,7 +102,7 @@ def hermes(pid, cursor):
         if not cursor:
             rows = rows[-LAST:]
         return {"path": "%s#%s" % (db, sid), "cursor": rows[-1]["id"] if rows else cursor, "rows": rows}
-    raise SystemExit(json.dumps({"error": "Hermes session %s not in any state.db" % sid}))
+    raise Waiting("Hermes saves its session on the first message")
 
 
 def main(harness, pid, cursor):
@@ -99,6 +112,8 @@ def main(harness, pid, cursor):
             return hermes(pid, cursor)
         path = claude(pid) if harness == "claude" else codex(pid)
         return tail(path, cursor)
+    except Waiting as w:  # "nothing yet", not an error: main.js keeps polling and picks the log up
+        return {"path": "", "cursor": 0, "chunk": "", "rows": [], "waiting": str(w)}
     except (OSError, ValueError, KeyError) as e:
         return {"error": "%s: %s" % (type(e).__name__, e)}
 

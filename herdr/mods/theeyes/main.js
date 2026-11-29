@@ -38,13 +38,25 @@ export function pick(file, statuses, crew, now, lastActive) {
 // Every agent's status word. agents() for done (it turns idle once seen); terminals() for working /
 // blocked on every machine, sub-agents included, and for error exactly as the spaces-chat sidebar
 // reads it (outcome): an error counts until its pane is focused (errSeen: address -> status_ms seen).
+// panechat: agents parked behind a chat pane carry core label panechat.chat=<chat pane id> (set by
+// panechat-header); they have no pane, so agents()/panes()/tab status miss them. {k: terminal, p: chat pane}.
+function parked() {
+  const ps = new Map(panes().map((p) => [p.pane, p]));
+  return terminals().flatMap((k) => {
+    const id = k.state === "live" && k.labels?.["panechat.chat"];
+    const p = id && ps.get(k.address.slice(0, k.address.lastIndexOf("/") + 1) + id);
+    return p ? [{ k, p }] : [];
+  });
+}
+// ponytail: "done" counts until herdr.seen reaches its turn (what Herdr's own seen tracking writes).
+const word = (k) => k.status === "error" ? "blocked" : k.status === "done" && k.labels?.["herdr.seen"] === String(k.turn) ? "idle" : k.status;
 const errSeen = new Map();
 function statuses() {
-  const out = agents().map((a) => a.status).filter((s) => s !== "error"), ps = panes(), now = focused()?.pane;
+  const out = [...agents(), ...parked().map(({ k }) => ({ status: word(k) }))].map((a) => a.status).filter((s) => s !== "error"), ps = panes(), now = focused()?.pane;
   for (const k of terminals()) {
     if (k.status === "working" || k.status === "blocked") out.push(k.status);
     if (k.status !== "error") continue;
-    const p = ps.find((p) => p.terminal === k.address) ?? ps.find((p) => p.pane === k.labels?.["herdr.chat"]);
+    const p = ps.find((p) => p.terminal === k.address) ?? ps.find((p) => p.pane === k.labels?.["herdr.chat"]) ?? parked().find((x) => x.k.address === k.address)?.p;
     if (p && p.pane === now) errSeen.set(k.address, k.status_ms);
     if (errSeen.get(k.address) !== k.status_ms) out.push("error");
   }

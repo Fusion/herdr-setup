@@ -12,7 +12,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home, layout, exec, shared, setShared, terminals, notify, nextCommand, checking } from "herdr";
+import { panes, props, run, theme, home, layout, exec, hc, shared, setShared, terminals, notify, nextCommand, checking } from "herdr";
 
 // herdr-app do, for commands whose reply we need (run() returns nothing).
 async function doCmd(command, args) {
@@ -25,12 +25,24 @@ async function doCmd(command, args) {
 const pause = () => exec("sleep", ["0.15"]);
 const obj = (k) => ({ ...(shared(k) ?? {}) });
 function remember(key, k, v) { const m = obj(key); if (v === undefined) delete m[k]; else m[k] = v; setShared(key, m); }
+// A parked terminal carries core label panechat.chat=<its chat pane> (as Shepherdr's herdr.chat), so
+// every mod (and every machine, after a restart) can still list it. Labels use machine-local ids.
+const local = (pane) => pane.slice(pane.lastIndexOf("/") + 1);
+const label = (address, pane) => hc(["label", address, `panechat.chat=${pane ? local(pane) : ""}`]);
+// Chat panes made before the label existed: label their terminals once (any copy may run it).
+function labelOld() {
+  const live = new Set(panes().filter((p) => p.mod === "panechat").map((p) => p.pane));
+  const has = new Map(terminals().map((k) => [k.address, k.labels?.["panechat.chat"]]));
+  for (const [pane, address] of Object.entries(obj("panechat.map")))
+    if (live.has(pane) && has.has(address) && has.get(address) !== local(pane)) label(address, pane);
+}
 
 // Native -> Chat: split a chat pane off the terminal's pane, then park the terminal.
 async function toChat(pane, address) {
   const { pane: mod } = await doCmd("pane.split", { direction: "down", pane, mod: "panechat", props: { for: address } });
   remember("panechat.map", mod, address);
   remember("panechat.view", address, "chat");
+  await label(address, mod);
   await doCmd("terminal.park", { terminal: address });
 }
 
@@ -42,9 +54,11 @@ async function toNative(mod, address) {
   for (let i = 0; i < 40 && !back; i++) { await pause(); back = panes().find((p) => p.terminal === address); } // keep is async
   if (!back) throw new Error(`${address} did not come back within 6 s`);
   await doCmd("pane.swap", { pane: back.pane, target: mod });
-  await doCmd("pane.close", { pane: mod });
+  // Before the close: it ends this header (it heads the chat pane), and the rest of this function with it.
   remember("panechat.map", mod, undefined);
   remember("panechat.view", address, "native");
+  await label(address, null);
+  await doCmd("pane.close", { pane: mod });
 }
 
 // Match the first visible tab frame, including the active child of a stack.
@@ -79,6 +93,7 @@ export default class Pane extends View {
     this.hovered = false;
     this.busy = false;
     if (checking()) return;
+    labelOld();
     // "panechat-header.toggle" (keys.json or herdr-app do) flips the focused pane; every copy hears it.
     cx.spawn(async (cx) => {
       for (;;) {
