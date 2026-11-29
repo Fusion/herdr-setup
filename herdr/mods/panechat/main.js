@@ -1,0 +1,530 @@
+// panechat: a read-only chat view of the agent (Claude Code, Codex or Hermes) running in terminal
+// props().for, on this Mac or on a remote machine ("vast/t12"). Opened in place of that terminal's
+// pane by the panechat-header toggle (which parks the terminal; it keeps running).
+// Reading: feed.py (stdlib Python) runs on the agent's own machine through exec's `on`, passed as
+// `python3 -c <source>`, so nothing is installed there. It finds the log from the agent's pid and
+// returns only what is new after a cursor (byte offset for jsonl, message id for Hermes' state.db,
+// opened read-only). rows.js turns that into chat rows.
+// Reply box: Enter sends to props().for only (never the focused terminal), after hc get/read confirm
+// it is still the agent this view reads; shift+Enter is a newline. Hermes is queued while busy.
+// Cards: hc get status.kind "permission" draws Allow once / Always / Deny; "question" draws the
+// choices read off the screen. A click re-checks the target and a fresh hc read before any key.
+// Card 4d: while the agent is blocked the reply box never queues; a typed choice (label or number) answers the
+// question card, anything else stays in the box with a note. Hermes pickers (clarify + approval) are read off
+// the screen and answered with arrows + enter. `panechat.submit` sends script.json {text} as if typed.
+// Scripts: `herdr-app do panechat.approve-once|approve-always|approve-deny` and `panechat.answer-<n>` (n from 1).
+
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, TextView, ScrollHandle, Textarea, TextareaState } from "gpui-base";
+import { exec, hc, props, theme, settings, checking, window, readTextFile, appHome, home, nextCommand, shared, setShared } from "herdr";
+import { newState, feed, applyCodex, feedHermes } from "./rows.js";
+import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERMES_APPROVE, promptOnScreen, questionFrom,
+  slashQuery, argQuery, matchCommands, matchModels, screenNote, modelArgs, modelOnScreen, withFiles,
+  cancelArgs, lastPrompt, resendPlan, pickerRows, completion, modelFromLog } from "./keys.js";
+
+// Card 4e. Scroll root cause: after a poll the old code called scroll_to_item(last row), which only REVEALS a
+// row and leaves an already visible one where it is. So a streaming answer (the last row growing), a card, or a
+// taller reply box pushed new text below the fold. `stick` was also read in the wheel handler before the wheel
+// had moved the offset. Now a 1px end marker follows the rows, and every size change of the rows or of the
+// viewport scrolls to it while stuck; stuck is re-read after the wheel has moved. Scrolled up: a "↓ new" chip.
+// Stop: the header's Stop button or Esc in the empty box sends the harness's cancel key (keys.js CANCEL), only
+// while hc says working. ↑ in the empty box loads the last prompt; Enter on it cancels that same turn first if
+// it still runs (resendPlan), waits until hc says it isn't working, then sends.
+// Scripts: `panechat.stop` / `panechat.stop-<addr>` (the header button), `panechat.up` (as if ↑ was pressed).
+const EMPTY_CTX = "PanechatEmpty", ACT = { esc: "panechat_esc", up: "panechat_up" };
+const pause = (s) => exec("sleep", [String(s)]);
+
+// Card 5: "/" picker (cmds.py lists the harness's commands and skills on its own machine), a model chip
+// (current model from the screen footer, else the log; a pick sends that harness's `/model <value>`),
+// and attachments (drop files on the view, or paste an image into the box; remote files go over with
+// `hc put` first, then the landed path is named). Picker keys follow Flockbook's composer.js (MIT).
+// Scripts: `panechat.script` sets the box text and files from ~/Tmp/the-muse/data/panechat/script.json
+// ({text}) as if typed; `panechat.submit` with {"text": null} sends the box as it stands; `panechat.submit`, `panechat.pick-<n>`, `panechat.model-<n>`.
+const SLASH_CTX = "PanechatSlash", SLASH = { up: "panechat_slash_up", down: "panechat_slash_down", tab: "panechat_slash_tab", esc: "panechat_slash_esc" };
+const ROWS = 8, CMDS_MS = 30000, MODEL_MS = 8000;
+const SCRIPT = `${home()}/Tmp/the-muse/data/panechat/script.json`;
+const PASTES = `${home()}/Tmp/the-muse/data/panechat/pastes`;
+const base = (p) => p.split("/").pop();
+// Card 5c. Image paste: the app API reads only text from the clipboard, so clip.applescript (osascript,
+// «class PNGf») saves the clipboard image into PASTES. If that fails, a disabled chip says why.
+// Card 5b. Claude's `/model <v>` also saves <v> as the default for new sessions (~/.claude/settings.json).
+// Chris wants the switch for this session only: read "model" first, then put that exact value back (one key,
+// Claude's own 2-space format; a missing key stays missing) and re-read it. A one-time settings.json.panechat.bak
+// is taken on the first "get" (before `/model` is sent) when none exists yet. Runs on the agent's machine (exec `on`), so pg1 works too.
+const CLAUDE_KEEP = `import json, os, shutil, sys
+p = os.path.expanduser("~/.claude/settings.json")
+d = json.load(open(p)) if os.path.exists(p) else {}
+if sys.argv[1] == "get" and os.path.exists(p) and not os.path.exists(p + ".panechat.bak"): shutil.copy2(p, p + ".panechat.bak")
+if sys.argv[1] == "set" and d.get("model") != json.loads(sys.argv[2]):
+    v = json.loads(sys.argv[2])
+    if v is None: d.pop("model", None)
+    else: d["model"] = v
+    open(p + ".panechat.tmp", "w").write(json.dumps(d, indent=2, ensure_ascii=False) + "\\n")
+    os.replace(p + ".panechat.tmp", p)
+    d = json.load(open(p))
+print(json.dumps(d.get("model")))`;
+
+const POLL = 1500;
+const REMOTE_POLL = 5000; // ponytail: one exec per poll; sink2-lv costs ~3.4 s per exec (probe §3). Streaming follower if this feels slow.
+const HARNESS = { "claude-code": "claude", codex: "codex", hermes: "hermes" }; // hc status.app -> feed.py
+
+export default class PaneChat extends View {
+  init(_props, cx) {
+    this.state = newState();
+    this.cursor = 0;
+    this.path = null;
+    this.error = null;
+    this.last = 0;
+    this.scroll = ScrollHandle.new();
+    this.stick = true; // follow new output while the view sits at the end
+    this.queue = []; // Hermes replies held until it is idle
+    this.note = null; // what the last send did, shown under the box
+    if (checking()) return;
+    this.reply = TextareaState.new({ placeholder: "Reply…  (shift+Enter: new line)", rows: 1 });
+    this.reply.set_auto_grow(1, 6);
+    try { cx.bind_keys([{ keystroke: "escape", action: ACT.esc, context: `${EMPTY_CTX} > Input` },
+      { keystroke: "up", action: ACT.up, context: `${EMPTY_CTX} > Input` }]); } catch {} // live only while the box is empty
+    try { cx.bind_keys(["up", "down", "tab", "escape"].map((k) => ({ keystroke: k, action: SLASH[k === "escape" ? "esc" : k], context: `${SLASH_CTX} > Input` }))); } catch {} // live only while the picker shows
+    this.files = []; // attached local paths, shown as chips; sent (hc put first when remote) with the next reply
+    this.reply.on("paste_other", (_e, cx) => cx.spawn(async (cx) => { await this.paste(); cx.notify(); }));
+    this.reply.on("change", (_e, cx) => { if (this.onText() || !this.reply.value() !== this.empty) cx.notify(); }); // re-key / redraw the picker
+    this.reply.on("submit", (e, cx) => {
+      if (e.shift) return; // the textarea already inserted the newline
+      const text = this.reply.value().replace(/\r?\n$/, "");
+      this.reply.set_value("");
+      const edit = this.edit; this.edit = null;
+      if (text.trim() || this.files.length) cx.spawn(async (cx) => { await (edit ? this.resend(text, edit) : this.send(text)); cx.notify(); });
+    });
+    cx.spawn(async (cx) => { // card buttons from scripts, the same path as a click
+      for (;;) {
+        const c = await nextCommand(), [verb, arg] = [c.split("-")[0], c.slice(c.indexOf("-") + 1)];
+        if (verb === "approve" && HERMES_APPROVE[arg]) await this.approve(arg);
+        else if (verb === "answer") await this.answer(this.pending?.question?.choices?.[Number(arg) - 1]);
+        else if (c === "submit") { // as if typed + Enter (an ↑ edit included)
+          const text = JSON.parse(await readTextFile(SCRIPT)).text ?? this.reply?.value() ?? "", edit = this.edit; // no text: the box as is
+          this.edit = null; this.reply?.set_value("");
+          await (edit ? this.resend(text, edit) : this.send(text));
+        }
+        else if (verb === "stop") { if (c === "stop" || arg === props()?.for) await this.stop(); } // every copy hears it
+        else if (c === "up") await this.up();
+        else if (c === "script") { this.reply?.set_value(JSON.parse(await readTextFile(SCRIPT)).text); this.onText(); } // as if typed
+        else if (c === "drop") this.drop(JSON.parse(await readTextFile(SCRIPT)).files); // as if dropped on the view
+        else if (c === "paste") await this.paste(); // as if an image was pasted into the box
+        else if (verb === "unattach") this.files.splice(Number(arg) - 1, 1); // the chip's ×
+        else if (verb === "pick") this.complete(Number(arg) - 1);
+        else if (verb === "model") await this.switchModel(this.cmds?.models?.[Number(arg) - 1]);
+        else this.note = `unknown panechat command "${c}"`;
+        cx.notify();
+      }
+    });
+    cx.spawn(async (cx) => { await this.tick(); cx.notify(); }); // the rows' first size change scrolls to the end
+    cx.timer.every(POLL, (cx) => {
+      if (this.queue.length && !this.sending) cx.spawn(async (cx) => { await this.flush(); cx.notify(); });
+      if (window()?.visible === false || this.busy) return;
+      const addr = props()?.for ?? "";
+      if (addr.includes("/") && Date.now() - this.last < REMOTE_POLL) return;
+      cx.spawn(async (cx) => { const n = this.cursor; if (await this.tick()) { if (!this.stick && this.cursor !== n) this.unseen = true; cx.notify(); } });
+    });
+  }
+
+  // feed.py on the agent's machine. Re-resolves the log each call, so a restarted agent is followed.
+  async read() {
+    const addr = props()?.for;
+    if (!addr) throw new Error("panechat opens from a pane header (props.for missing)");
+    const t = JSON.parse((await hc(["get", addr, "--json"])).stdout || "{}");
+    const harness = HARNESS[t.status?.app];
+    if (!t.foreground?.pid) throw new Error(`no program running in ${addr}`);
+    if (!harness) throw new Error(`${t.foreground.name ?? "this program"} is not Claude Code, Codex or Hermes`);
+    this.agent = { harness, pid: t.foreground.pid }; // what a reply must still find there
+    this.working = t.status?.state === "working"; // Esc stops only then
+    await this.prompt(addr, harness, t.status);
+    this.src ??= await readTextFile(`${appHome()}/mods/panechat/feed.py`);
+    const on = addr.includes("/") ? addr.split("/")[0] : null;
+    if (Date.now() - (this.cmdsAt ?? 0) > CMDS_MS) await this.loadCmds(harness, t.cwd, on);
+    if (Date.now() - (this.modelAt ?? 0) > MODEL_MS) { // the footer is current; the log lags a switch until the next turn
+      this.modelAt = Date.now();
+      const m = modelOnScreen(harness, JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text);
+      if (m !== this.screenModel) { this.screenModel = m; this.pendingChanged = true; }
+    }
+    const r = await exec("python3", ["-c", this.src, harness, String(t.foreground.pid), String(this.cursor)], { on, timeout: 30000 });
+    const d = JSON.parse(r.stdout || "{}");
+    if (d.error || r.code !== 0) throw new Error(d.error || r.stderr.trim().split("\n").pop() || "feed.py failed");
+    if (harness === "claude") this.logModel = modelFromLog(d.chunk) ?? this.logModel; // pg1 has no status line
+    return { harness, d };
+  }
+
+  // cmds.py on the agent's machine, like feed.py: its "/" commands, skills and models. Cached CMDS_MS.
+  async loadCmds(harness, cwd, on) {
+    this.cmdsSrc ??= await readTextFile(`${appHome()}/mods/panechat/cmds.py`);
+    this.cmdsAt = Date.now();
+    const r = await exec("python3", ["-c", this.cmdsSrc, harness, cwd || "."], { on, timeout: 30000 });
+    const c = JSON.parse(r.stdout || "{}");
+    if (!c.error && r.code === 0) this.cmds = c; // a failed list keeps the last good one
+  }
+
+  // Reads what's new. True when rows changed.
+  async tick() {
+    this.busy = true;
+    this.last = Date.now();
+    try {
+      let { harness, d } = await this.read();
+      if (d.path !== this.path) { // a new session: start over from its end
+        const again = this.cursor !== 0;
+        this.path = d.path; this.cursor = 0; this.state = newState();
+        if (again) ({ harness, d } = await this.read());
+      }
+      const had = this.error;
+      this.error = null;
+      if (d.cursor === this.cursor) return Boolean(had) || this.pendingChanged;
+      if (harness === "hermes") feedHermes(this.state, d.rows);
+      else feed(this.state, d.chunk, harness === "codex" ? applyCodex : undefined);
+      this.cursor = d.cursor;
+      return true; // new data: a finished call changes an existing row, so always redraw
+    } catch (e) {
+      const changed = this.error !== String(e.message ?? e);
+      this.error = String(e.message ?? e);
+      return changed;
+    } finally { this.busy = false; }
+  }
+
+  // Is props().for still the agent this view reads? hc get: same pid and harness; hc read: a live screen.
+  async target() {
+    const addr = props()?.for;
+    const t = JSON.parse((await hc(["get", addr, "--json"])).stdout || "{}");
+    const harness = HARNESS[t.status?.app];
+    if (!this.agent || t.foreground?.pid !== this.agent.pid || harness !== this.agent.harness)
+      throw new Error(`${addr} is no longer the ${this.agent?.harness ?? "agent"} this view reads; not sent`);
+    const r = await hc(["read", addr, "--json"]);
+    if (r.code !== 0 || !JSON.parse(r.stdout || "{}").text) throw new Error(`hc read ${addr} failed; not sent`);
+    return { addr, harness, state: t.status?.state };
+  }
+
+  // A pending approval or question, from hc get status.kind plus the screen. Sets this.pending.
+  async prompt(addr, harness, status) {
+    const kind = status?.state === "blocked" ? status.kind : null;
+    let next = null;
+    if (kind === "permission" || kind === "question") {
+      const text = JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text;
+      next = { kind, msg: status.msg ?? "", harness, question: kind === "question" ? questionFrom(harness, addr, text) : null,
+        approvals: kind === "permission" ? approvalChoices(harness, addr, text) : null };
+    }
+    this.pendingChanged = JSON.stringify(next) !== JSON.stringify(this.pending ?? null);
+    this.pending = next;
+  }
+
+  // Approval click: still our agent, still blocked on a permission, prompt still on a fresh screen.
+  async approve(action) {
+    try {
+      const { addr, harness } = await this.target();
+      const t = JSON.parse((await hc(["get", addr, "--json"])).stdout || "{}");
+      if (t.status?.kind !== "permission") throw new Error(`${addr} is not asking for permission any more; nothing sent`);
+      const text = JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text;
+      if (!promptOnScreen(harness, text)) throw new Error(`the ${harness} prompt is not on ${addr}'s screen; nothing sent`);
+      this.once(addr, t.turn, t.status?.msg);
+      const r = await hc(approveArgs(harness, addr, action, text));
+      this.note = r.code === 0 ? `${action} → ${addr}` : `not sent: ${(r.stderr || r.stdout).trim()}`;
+      if (r.code === 0) this.pending = null;
+    } catch (e) { this.note = String(e.message ?? e); }
+  }
+
+  // One answer per prompt, across every panechat copy and double click: a second press of "1" would
+  // land in the agent's input box (seen live on pg1/t5). Check and set with no await between.
+  once(addr, turn, msg) {
+    const key = `panechat.answered.${addr}`;
+    const id = JSON.stringify([turn, msg]); // ponytail: the same command asked twice in one turn needs the terminal
+    if (shared(key) === id) throw new Error(`this ${addr} prompt was already answered; nothing sent`);
+    setShared(key, id);
+  }
+
+  // Question click: the same choice must still be on a fresh screen.
+  async answer(choice) {
+    try {
+      if (!choice) throw new Error("no such choice");
+      const { addr, harness } = await this.target();
+      const text = JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text;
+      const now = questionFrom(harness, addr, text)?.choices.find((c) => c.label === choice.label);
+      if (!now) throw new Error(`"${choice.label}" is no longer on ${addr}'s screen; nothing sent`);
+      const g = JSON.parse((await hc(["get", addr, "--json"])).stdout || "{}");
+      this.once(addr, g.turn, g.status?.msg + now.label);
+      const r = await hc(now.args);
+      this.note = r.code === 0 ? `answered "${now.label}" → ${addr}` : `not sent: ${(r.stderr || r.stdout).trim()}`;
+      if (r.code === 0) this.pending = null;
+    } catch (e) { this.note = String(e.message ?? e); }
+  }
+
+  async send(text) {
+    try {
+      const { addr, harness, state } = await this.target();
+      if (state === "blocked") { // waiting on the user: never queue, never type into the prompt
+        const b = blockedReply(this.pending, text);
+        if (b.choice) return await this.answer(b.choice);
+        this.reply?.set_value(text); // keep what was typed
+        this.note = b.note; return;
+      }
+      const screen = screenNote(this.cmds?.commands, text); // a bare /model opens a menu in the terminal: never sent
+      if (screen) { this.reply?.set_value(text); this.note = screen; return; }
+      if (mustQueue(harness, state)) { this.queue.push(text); this.note = `queued (${this.queue.length}): Hermes is ${state}`; return; }
+      const files = this.files.length;
+      if (files) text = withFiles(harness, text, await this.landed(addr)); // Hermes: path first
+      const go = () => hc(replyArgs(addr, text));
+      const r = harness === "claude" && /^\/model\s+\S/.test(text.trim()) ? await this.sessionOnly(addr, go) : await go();
+      if (r.code === 0) { this.sent = text; if (files) this.files = []; } // what ↑ loads; chips go once sent
+      this.note = r.code === 0 ? `sent to ${addr}${files ? ` with ${files} file${files > 1 ? "s" : ""}` : ""}` : `not sent: ${(r.stderr || r.stdout).trim()}`;
+    } catch (e) { this.note = String(e.message ?? e); }
+  }
+
+  // Attached files as the agent's machine sees them: local paths as they are, remote ones `hc put` first.
+  async landed(addr) {
+    if (!addr.includes("/")) return [...this.files];
+    const out = [];
+    for (const f of this.files) {
+      const r = await hc(["put", "--json", addr, f]);
+      const p = r.code === 0 && JSON.parse(r.stdout || "{}").path;
+      if (!p) throw new Error(`hc put ${base(f)} → ${addr} failed; not sent: ${(r.stderr || r.stdout).trim()}`);
+      out.push(p);
+    }
+    return out;
+  }
+
+  drop(paths) {
+    const add = (paths ?? []).filter((p) => p && !this.files.includes(p));
+    this.files.push(...add);
+    if (add.length) this.note = `attached ${add.map(base).join(", ")}`;
+  }
+
+  // A paste with no text: save the clipboard image (clip.applescript) and attach it.
+  async paste() {
+    try {
+      await exec("mkdir", ["-p", PASTES]);
+      const out = `${PASTES}/paste-${Date.now()}.png`;
+      const r = await exec("osascript", [`${appHome()}/mods/panechat/clip.applescript`, out], { timeout: 10000 });
+      if (r.code !== 0) throw new Error(r.stderr.trim().split("\n").pop() || `osascript exit ${r.code}`);
+      if (r.stdout.trim() !== out) { this.note = "the clipboard holds no image"; return; }
+      this.pasteOff = null; this.drop([out]);
+    } catch (e) { this.pasteOff = `image paste is off: ${e.message ?? e}`; this.note = this.pasteOff; }
+  }
+
+  // Stop: the harness's own cancel key, only while hc says working (ctrl+c at an idle Hermes could end it).
+  async stop() {
+    try {
+      const { addr, harness, state } = await this.target();
+      if (state !== "working") { this.note = `${addr} is ${state ?? "not working"}; nothing to stop`; return false; }
+      for (const a of cancelArgs(harness, addr)) {
+        const r = await hc(a);
+        if (r.code !== 0) throw new Error(`stop not sent: ${(r.stderr || r.stdout).trim()}`);
+        await pause(0.5); // Claude puts the prompt back first; its clear key must land after that
+      }
+      this.note = `stopped ${addr}`; this.working = false;
+      return true;
+    } catch (e) { this.note = String(e.message ?? e); return false; }
+  }
+
+  // ↑ in the empty box: the last prompt for editing, and whether a turn was running then (hc get).
+  async up() {
+    const text = lastPrompt(this.sent, this.state.rows);
+    if (!text) { this.note = "no earlier prompt to edit"; return; }
+    const g = JSON.parse((await hc(["get", props()?.for, "--json"])).stdout || "{}");
+    this.edit = { working: g.status?.state === "working", turn: g.turn };
+    this.reply?.set_value(text); this.reply?.focus();
+    this.note = this.edit.working ? "Editing the running prompt: Enter stops that turn, then sends this." : "Editing the last prompt.";
+  }
+
+  // Enter on an ↑ edit: cancel the same turn if it still runs, wait until it isn't working, then send.
+  async resend(text, edit) {
+    const addr = props()?.for, state = async () => JSON.parse((await hc(["get", addr, "--json"])).stdout || "{}");
+    const g = await state();
+    if (resendPlan(edit, { state: g.status?.state, turn: g.turn }) === "cancel") {
+      if (!(await this.stop())) { this.reply?.set_value(text); return; } // keep the edit; the note says why
+      let s = "working";
+      for (let i = 0; i < 40 && s === "working"; i++) { await pause(0.3); s = (await state()).status?.state; }
+      if (s === "working") { this.reply?.set_value(text); this.note = `${addr} still working after Stop; not sent`; return; }
+    }
+    await this.send(text);
+  }
+
+  // Box text -> picker rows. True when what the picker shows changed (so the view redraws).
+  onText() {
+    const text = this.reply?.value() ?? "", was = JSON.stringify([this.pick?.kind, this.pick?.rows.length, this.sel]);
+    this.pick = text === this.pickOff ? null : pickerRows(this.cmds, text); // Esc hides it until the text changes
+    if (text !== this.pickOff) this.pickOff = null;
+    this.sel = Math.min(this.sel ?? 0, (this.pick?.rows.length ?? 1) - 1);
+    if (!this.pick) this.sel = 0;
+    return was !== JSON.stringify([this.pick?.kind, this.pick?.rows.length, this.sel]);
+  }
+
+  // Tab / click / panechat.pick-<n>: put row i into the box, cursor at the end. "/model " opens the model list.
+  complete(i) {
+    const row = this.pick?.rows[i];
+    if (!row) { this.note = "nothing to pick there"; return; }
+    const v = completion(this.agent?.harness, this.pick.kind, row);
+    this.reply.set_value(v); this.reply.set_selected_range({ start: v.length, end: v.length }); this.reply.focus();
+    this.sel = 0; this.onText();
+    this.note = `picked: ${v.trim()}`;
+  }
+
+  // Claude only: run fn (which sends `/model <v>`), then put settings.json "model" back to what it was.
+  async sessionOnly(addr, fn) {
+    const on = addr.includes("/") ? addr.split("/")[0] : null;
+    const keep = async (...a) => { const r = await exec("python3", ["-c", CLAUDE_KEEP, ...a], { on, timeout: 15000 });
+      if (r.code !== 0) throw new Error(`settings.json: ${r.stderr.trim().split("\n").pop()}`); return r.stdout.trim(); };
+    const before = await keep("get"); // JSON text: "fable", or null when there is no key
+    const r = await fn();
+    if (r.code !== 0) return r;
+    for (let i = 0; i < 20 && (await keep("get")) === before; i++) await pause(0.25); // Claude writes it after the switch
+    const now = await keep("set", before);
+    if (now !== before) throw new Error(`model switched, but settings.json "model" is ${now}, not ${before}; fix it by hand`);
+    this.kept = `default kept: ${before}`;
+    return r;
+  }
+
+  // A model chosen from the chip: the target guard, then that harness's own `/model <v>` (never bare).
+  async switchModel(m) {
+    this.models = false;
+    try {
+      if (!m) throw new Error("no such model");
+      const { addr, harness, state } = await this.target();
+      if (state === "working" || state === "blocked") throw new Error(`${addr} is ${state}; switch the model when it is idle`);
+      const args = modelArgs(harness, addr, m), go = () => hc(args);
+      this.kept = null;
+      const r = harness === "claude" ? await this.sessionOnly(addr, go) : await go();
+      this.note = r.code === 0 ? `model → ${m.value} in ${addr} (this session only${this.kept ? "; " + this.kept : ""})`
+        : `not sent: ${(r.stderr || r.stdout).trim()}`;
+      this.modelAt = 0; // re-read the footer on the next poll
+    } catch (e) { this.note = String(e.message ?? e); }
+  }
+
+  // The picker (commands, or models after "/model ") or the chip's model list: up to ROWS rows around sel.
+  list(t, rows, sel, label, click) {
+    const from = Math.max(0, sel - ROWS + 1);
+    return v_flex().mb(4).py(4).rounded(8).bg(t.raised).border(1).border_color(t.border).children(rows.slice(from, from + ROWS).map((r, j) =>
+      h_flex().id(`pc-pick-${from + j}`).gap(8).px(10).py(2).text_size(12).cursor_pointer().hover((s) => s.bg(t.selected))
+        .when(from + j === sel, (el) => el.bg(t.selected))
+        .child(div().flex_none().font_semibold().text_color(t.foreground).child(label(r)[0]))
+        .child(div().flex_1().truncate().text_color(t.dim).child(label(r)[1] ?? ""))
+        .on_click((_e, cx) => cx.spawn(async (cx) => { await click(from + j); cx.notify(); }))))
+      .when(rows.length > ROWS, (el) => el.child(div().px(10).text_size(10.5).text_color(t.dim).child(`${rows.length} matches`)));
+  }
+
+  // Keep the end marker in view while stuck. Runs on every size change of the rows and of the viewport.
+  follow(cx) {
+    if (!this.stick) return;
+    this.scroll.scroll_to_item(1); // child 0 = the rows, child 1 = the end marker
+    this.unseen = false; cx.notify();
+  }
+
+  // Sends held Hermes replies, oldest first, once it is idle.
+  async flush() {
+    this.sending = true;
+    try {
+      const { harness, state } = await this.target();
+      if (!mustQueue(harness, state)) await this.send(this.queue.shift());
+    } catch (e) { this.note = String(e.message ?? e); } finally { this.sending = false; }
+  }
+
+  // One card button; off = the harness has no key for it (shown, disabled, with the reason).
+  button(t, id, label, tone, off, tip, click) {
+    return div().id(id).flex_none().px(10).py(4).rounded(6).text_size(12).font_semibold().border(1)
+      .border_color(off ? t.border : tone).text_color(off ? t.dim : tone).tooltip(tip).child(label)
+      .when(!off, (el) => el.cursor_pointer().hover((s) => s.bg(tone + "26"))
+        .on_click((_e, cx) => cx.spawn(async (cx) => { await click(); cx.notify(); })));
+  }
+
+  card(t) {
+    const p = this.pending, h = p.harness;
+    const box = v_flex().gap(6).mx(14).my(6).px(10).py(8).rounded(8).bg(t.raised).border(1).border_color(t.blocked)
+      .child(div().text_size(11).font_semibold().text_color(t.blocked).child(p.kind === "permission" ? "Needs your approval" : "Question"))
+      .when(Boolean(p.msg), (el) => el.child(div().text_size(12).text_color(t.foreground).child(p.msg)));
+    if (p.kind === "permission") {
+      const k = p.approvals ?? {}; // read off the screen for Hermes: its rows differ per command
+      const b = (a, label, tone) => this.button(t, `pc-${a}`, label, tone, !k[a],
+        k[a] ? `Presses ${k[a].slice(2).join(" + ")} in ${props()?.for}` : `${h} doesn't offer "${label}" here; answer in the terminal`,
+        () => this.approve(a));
+      return box.child(h_flex().gap(6).child(b("once", "Allow once", t.done)).child(b("always", "Always", t.working))
+        .child(b("deny", "Deny", t.blocked)));
+    }
+    const cs = p.question?.choices ?? [];
+    return box.child(h_flex().flex_wrap().gap(6).children(cs.length
+      ? cs.map((c, i) => this.button(t, `pc-q${i}`, c.label, t.accent ?? t.foreground, false, `Sends: ${c.args.slice(2).join(" ")}`, () => this.answer(c)))
+      : [this.button(t, "pc-q-none", "Answer in the terminal", t.dim, true, "No choices could be read off the screen; panechat won't guess keys", null)]));
+  }
+
+  call(t, c) {
+    const mono = settings().font_family;
+    const mark = !c.done ? "…" : c.error ? "✗" : "✓";
+    const tone = !c.done ? t.working : c.error ? t.blocked : t.done;
+    const exit = c.exit !== null && c.exit !== undefined ? `exit ${c.exit}` : null;
+    const diff = c.diff?.slice(0, 12);
+    return v_flex().gap(2).px(8).py(5).rounded(6).bg(t.raised).border(1).border_color(t.border)
+      .child(h_flex().gap(6).items_center().text_size(11.5)
+        .child(div().flex_none().text_color(tone).font_semibold().child(mark))
+        .child(div().flex_none().font_semibold().text_color(t.foreground).child(c.name))
+        .child(div().flex_1().truncate().text_color(t.dim).font_family(mono).child(c.summary))
+        .when(Boolean(exit), (el) => el.child(div().flex_none().px(5).rounded(4).text_size(10.5).bg(tone + "26").text_color(tone).child(exit))))
+      .when(Boolean(diff?.length), (el) => el.child(v_flex().font_family(mono).text_size(11).children(
+        diff.map((l) => div().truncate().text_color(l[0] === "+" ? t.done : l[0] === "-" ? t.blocked : t.dim).child(l || " "))
+          .concat(c.diff.length > 12 ? [div().text_color(t.dim).child(`… ${c.diff.length - 12} more lines`)] : []))))
+      .when(c.error && !diff && Boolean(c.output), (el) => el.child(div().font_family(mono).text_size(11).text_color(t.blocked).child(c.output.split("\n").slice(0, 4).join("\n"))));
+  }
+
+  row(t, r) {
+    if (r.k === "user")
+      return h_flex().justify_end().child(div().max_w(560).px(10).py(6).rounded(10).bg(t.selected).text_color(t.foreground)
+        .child(TextView.markdown(`u-${r.id}`, r.text).selectable(true)));
+    if (r.k === "assistant")
+      return div().max_w(720).text_color(t.foreground).child(TextView.markdown(`a-${r.id}`, r.text).selectable(true));
+    if (r.k === "tools") return v_flex().gap(4).children(r.calls.map((c) => this.call(t, c)));
+    return div().text_size(11).text_color(t.dim).child(r.text);
+  }
+
+  render(cx) {
+    const t = theme();
+    const rows = this.state.rows;
+    return v_flex().id("panechat-root").size_full().bg(t.background).text_size(13)
+      .on_drop((e, cx) => { this.drop(e.paths); cx.notify(); })
+      .child(v_flex().id("panechat-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).px(14).py(10)
+        .on_size_change((_s, cx) => this.follow(cx)) // the viewport shrank: a card, a taller box
+        .on_scroll_wheel((_e, cx) => cx.timer.after(80, (cx) => { // read where it is once the wheel has moved it
+          const o = this.scroll.offset().y, v = this.scroll.viewport_size().height, c = this.scroll.content_size().height;
+          this.stick = o + v >= c - 1; // scrolled up: stop following until back at the end
+          if (this.stick) this.unseen = false;
+          cx.notify();
+        }))
+        .child(v_flex().id("panechat-rows").gap(10).on_size_change((_s, cx) => this.follow(cx)) // new rows, a row growing
+          .children(rows.length ? rows.map((r) => this.row(t, r))
+            : [div().text_color(t.dim).child(this.error ?? (this.path ? "No messages yet." : "Finding the session…"))]))
+        .child(div().id("panechat-end").h(1)))
+      .when(Boolean(this.unseen && !this.stick), (el) => el.child(h_flex().justify_center().py(2).child(
+        this.button(t, "pc-new", "↓ new", t.accent ?? t.working, false, "Jump to the newest message",
+          () => { this.stick = true; this.unseen = false; this.scroll.scroll_to_item(1); }))))
+      .when(Boolean(this.error && rows.length), (el) => el.child(div().px(14).py(4).text_size(11).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.pending), (el) => el.child(this.card(t)))
+      .when(Boolean(this.reply), (el) => el.child(v_flex().px(14).py(8).gap(4).border_t(1).border_color(t.border)
+        .when(Boolean(this.pick), (el) => el.child(this.list(t, this.pick.rows, this.sel,
+          (r) => this.pick.kind === "cmd" ? [`/${r.name}`, r.hint ? `${r.hint}  ${r.description ?? ""}` : r.description] : [r.value, r.label],
+          (i) => this.complete(i))))
+        .when(Boolean(this.models && this.cmds?.models?.length), (el) => el.child(this.list(t, this.cmds.models, -1,
+          (r) => [r.value, r.label], (i) => this.switchModel(this.cmds.models[i]))))
+        .when(Boolean(this.files?.length || this.pasteOff), (el) => el.child(h_flex().flex_wrap().gap(6)
+          .children(this.files.map((f, i) => h_flex().id(`pc-file-${i}`).gap(4).px(8).py(2).rounded(6).text_size(11.5)
+            .bg(t.raised).border(1).border_color(t.border).text_color(t.foreground).tooltip(f)
+            .child(div().max_w(220).truncate().child(base(f)))
+            .child(div().id(`pc-unattach-${i}`).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.blocked)).child("×")
+              .on_click((_e, cx) => { this.files.splice(i, 1); cx.notify(); }))))
+          .when(Boolean(this.pasteOff), (el) => el.child(this.button(t, "pc-paste-off", "image paste off", t.dim, true, this.pasteOff, null)))))
+        .child(div().id("pc-box").w_full().px(10).py(6).rounded(8).bg(t.raised).border(1).border_color(t.border)
+          .when((this.empty = !this.reply.value()), (el) => el.key_context(EMPTY_CTX)) // Esc and ↑ are ours only while empty
+          .when(Boolean(this.pick), (el) => el.key_context(SLASH_CTX)) // ↑↓ Tab Esc drive the picker while it shows
+          .on_action(SLASH.up, (_e, cx) => { this.sel = (this.sel + this.pick.rows.length - 1) % this.pick.rows.length; cx.notify(); })
+          .on_action(SLASH.down, (_e, cx) => { this.sel = (this.sel + 1) % this.pick.rows.length; cx.notify(); })
+          .on_action(SLASH.tab, (_e, cx) => { this.complete(this.sel); cx.notify(); })
+          .on_action(SLASH.esc, (_e, cx) => { this.pickOff = this.reply.value(); this.pick = null; cx.notify(); })
+          .on_action(ACT.esc, (_e, cx) => { if (this.working) cx.spawn(async (cx) => { await this.stop(); cx.notify(); }); else cx.propagate(); })
+          .on_action(ACT.up, (_e, cx) => cx.spawn(async (cx) => { await this.up(); cx.notify(); }))
+          .child(Textarea.new(this.reply).w_full()))
+        .child(h_flex().gap(8).items_center()
+          .child(this.button(t, "pc-model", `${this.screenModel ?? this.logModel ?? "model ?"} ▾`, t.dim, !this.cmds?.models?.length,
+            this.cmds?.models?.length ? "Switch this session's model (sends the harness's own /model <name>)" : "No model list read for this agent yet",
+            () => { this.models = !this.models; }))
+          .when(Boolean(this.note), (el) => el.child(div().flex_1().text_size(11).text_color(this.queue.length ? t.working : t.dim).child(this.note))))));
+  }
+}

@@ -1,0 +1,210 @@
+// Claude Code session jsonl -> chat rows. Pure (no herdr imports), so `bun test` loads it.
+// Row shape follows flockbook-modfeed's `row` (k: "user" | "assistant" | "tools" | "note",
+// id, ts, text, calls); see THIRD_PARTY_NOTICES.md. Calls carry what a compact card needs:
+// name, summary, done, error, exit (Bash), diff lines (Edit/Write/MultiEdit), output.
+
+const TRIM = 600; // ponytail: output is cut for the card; full output stays in the terminal.
+
+export function newState() {
+  return { rows: [], calls: new Map(), rest: "" };
+}
+
+// One-line description of a tool call, from its input.
+export function summary(name, input = {}) {
+  const v = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.query ?? input.description ?? input.prompt ?? input.skill;
+  return typeof v === "string" ? v.split("\n")[0].slice(0, 200) : name;
+}
+
+// Diff lines ("+x", "-y", " z") for file tools: the result's structuredPatch, else the input.
+export function diffOf(name, input = {}, result) {
+  const patch = result?.structuredPatch;
+  if (Array.isArray(patch) && patch.length) return patch.flatMap((h) => h.lines ?? []);
+  const lines = (s) => String(s ?? "").replace(/\n$/, "").split("\n");
+  if (name === "Edit") return [...lines(input.old_string).map((l) => "-" + l), ...lines(input.new_string).map((l) => "+" + l)];
+  if (name === "MultiEdit") return (input.edits ?? []).flatMap((e) => [...lines(e.old_string).map((l) => "-" + l), ...lines(e.new_string).map((l) => "+" + l)]);
+  if (name === "Write") return lines(input.content).map((l) => "+" + l);
+  return null;
+}
+
+const textOf = (c) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((b) => (b.type === "text" ? b.text : "")).join("\n") : "");
+
+// Typed or pasted by the person, not harness noise (<command-name>, <system-reminder>, ...).
+const isHuman = (o, text) => !o.isMeta && text.trim() && !/^\s*<[a-z-]+>/.test(text);
+// A message sent with `hc send` from another machine arrives wrapped: <hc from="mac/ppid:1">text</hc>.
+export const unwrap = (text) => text.replace(/^\s*<hc from="[^"]*">([\s\S]*)<\/hc>\s*$/, "$1");
+
+// Shared by every harness: a tool call becomes a card; consecutive calls share one card row.
+function pushCall(state, ts, id, name, input = {}, extra = {}) {
+  const call = { id, name, summary: summary(name, input), input, done: false, error: false, exit: null, diff: null, output: "", ...extra };
+  state.calls.set(id, call);
+  const last = state.rows[state.rows.length - 1];
+  if (last?.k === "tools") last.calls.push(call);
+  else state.rows.push({ k: "tools", id: "tools-" + id, ts, calls: [call] });
+  return call;
+}
+
+function endCall(call, { error = false, exit = null, output = "", diff = call.diff } = {}) {
+  call.done = true;
+  call.error = Boolean(error);
+  call.exit = exit;
+  call.output = output.length > TRIM ? output.slice(0, TRIM) + "…" : output;
+  call.diff = diff;
+}
+
+const addCall = (state, o, b) => pushCall(state, Date.parse(o.timestamp) || null, b.id, b.name, b.input ?? {});
+
+function finishCall(state, o, b) {
+  const call = state.calls.get(b.tool_use_id);
+  if (!call) return;
+  const out = textOf(b.content);
+  const m = /^Exit code (\d+)/.exec(out);
+  endCall(call, {
+    error: b.is_error, output: out,
+    exit: call.name === "Bash" ? (m ? Number(m[1]) : b.is_error ? null : 0) : null,
+    diff: diffOf(call.name, call.input, o.toolUseResult),
+  });
+}
+
+// One parsed jsonl object into the state.
+export function apply(state, o) {
+  if (!o || o.isSidechain || (o.type !== "user" && o.type !== "assistant")) return;
+  const ts = Date.parse(o.timestamp) || null;
+  const content = o.message?.content;
+  if (o.type === "user" && typeof content === "string") {
+    const text = unwrap(content);
+    if (isHuman(o, text)) state.rows.push({ k: "user", id: o.uuid, ts, text });
+    return;
+  }
+  if (!Array.isArray(content)) return;
+  content.forEach((b, i) => {
+    if (b.type === "tool_use") addCall(state, o, b);
+    else if (b.type === "tool_result") finishCall(state, o, b);
+    else if (b.type === "text" && o.type === "assistant" && b.text.trim()) state.rows.push({ k: "assistant", id: `${o.uuid}-${i}`, ts, text: b.text });
+    else if (b.type === "text" && o.type === "user") {
+      if (/^\[Request interrupted/.test(b.text)) state.rows.push({ k: "note", id: `${o.uuid}-${i}`, ts, text: "Interrupted" });
+      else if (isHuman(o, b.text)) state.rows.push({ k: "user", id: `${o.uuid}-${i}`, ts, text: b.text });
+    }
+  });
+}
+
+// Feed a chunk of the file (any split); a trailing partial line waits for the next chunk.
+// `apply` picks the harness: Claude Code (default) or Codex (applyCodex).
+export function feed(state, chunk, applyLine = apply) {
+  const lines = (state.rest + chunk).split("\n");
+  state.rest = lines.pop();
+  for (const l of lines) {
+    if (!l.trim()) continue;
+    try { applyLine(state, JSON.parse(l)); } catch { /* a torn or foreign line: skip */ }
+  }
+  return state;
+}
+
+// The jsonl path Claude Code writes for a session: cwd with every non-alphanumeric as "-"
+// (seen: "/.hermes" -> "--hermes", "com~apple~CloudDocs" -> "com-apple-CloudDocs").
+export function logPath(home, cwd, sessionId) {
+  return `${home}/.claude/projects/${cwd.replace(/[^A-Za-z0-9]/g, "-")}/${sessionId}.jsonl`;
+}
+
+// Unified diff text -> diff lines, without the ---/+++/@@ headers.
+const udiff = (t) => String(t ?? "").split("\n").filter((l) => /^[-+ ]/.test(l) && !/^(---|\+\+\+) /.test(l));
+
+// ---- Codex (~/.codex/sessions/**/rollout-*.jsonl). Two generations seen on this Mac:
+// older: response_item function_call {name: exec_command|shell_command, arguments {cmd}} + function_call_output
+//   ("Process exited with code N ... Output:\n..."), custom_tool_call apply_patch (+ item_completed FileChange).
+// newer (0.17x, "code mode"): custom_tool_call exec (JS wrapper) whose real work is reported as
+//   event_msg item_completed CommandExecution {command, exit_code, aggregated_output} / FileChange / McpToolCall.
+// The JS wrapper is not shown; its inner items are. Messages: response_item message role user|assistant.
+const codexText = (c) => (Array.isArray(c) ? c.map((b) => b.text ?? "").join("\n") : String(c ?? ""));
+const codexNoise = (t) => /^\s*(<|# AGENTS\.md|# Files mentioned)/.test(t) && !/## My request:/.test(t);
+
+function patchDiff(input) { // apply_patch input: "*** Update File: x" + hunk lines
+  return String(input ?? "").split("\n").filter((l) => /^[-+ ]/.test(l) && !l.startsWith("***"));
+}
+
+export function applyCodex(state, o) {
+  const p = o?.payload;
+  if (!p) return;
+  const ts = Date.parse(o.timestamp) || null;
+  if (o.type === "response_item") {
+    if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
+      let text = codexText(p.content);
+      if (p.role === "user") {
+        if (codexNoise(text)) { const m = /## My request:\n([\s\S]*)/.exec(text); if (!m) return; text = m[1]; }
+        if (text.trim()) state.rows.push({ k: "user", id: p.id ?? `u-${o.ordinal ?? ts}`, ts, text: text.trim() });
+      } else if (text.trim()) state.rows.push({ k: "assistant", id: p.id ?? `a-${o.ordinal ?? ts}`, ts, text });
+    } else if (p.type === "function_call") {
+      let input = {};
+      try { input = JSON.parse(p.arguments || "{}"); } catch {}
+      const shell = /^(exec_command|shell_command|shell|local_shell)$/.test(p.name);
+      const cmd = Array.isArray(input.command) ? input.command[input.command.length - 1] : input.cmd ?? input.command;
+      pushCall(state, ts, p.call_id, shell ? "Bash" : p.name, shell ? { command: cmd } : input);
+    } else if (p.type === "function_call_output") {
+      const call = state.calls.get(p.call_id);
+      if (!call) return;
+      const out = typeof p.output === "string" ? p.output : codexText(p.output);
+      const m = /Process exited with code (\d+)/.exec(out);
+      const exit = m ? Number(m[1]) : null;
+      endCall(call, { exit, error: exit !== null && exit !== 0, output: out.replace(/^[\s\S]*?Output:\n/, "") });
+    } else if (p.type === "custom_tool_call" && p.name === "apply_patch") {
+      const file = /\*\*\* (?:Update|Add|Delete) File: (.+)/.exec(p.input ?? "")?.[1];
+      pushCall(state, ts, p.call_id, "Edit", { file_path: file }, { diff: patchDiff(p.input) });
+    } else if (p.type === "custom_tool_call_output") {
+      const call = state.calls.get(p.call_id);
+      if (call && !call.done) endCall(call, { output: codexText(p.output) });
+    }
+    return;
+  }
+  if (o.type !== "event_msg" || p.type !== "item_completed") return;
+  const it = p.item ?? {};
+  if (it.type === "CommandExecution") {
+    const cmd = Array.isArray(it.command) ? it.command[it.command.length - 1] : String(it.command ?? "");
+    const call = state.calls.get(it.id) ?? pushCall(state, ts, it.id, "Bash", { command: cmd });
+    endCall(call, { exit: it.exit_code ?? null, error: it.status === "failed" || (it.exit_code ?? 0) !== 0, output: it.aggregated_output ?? it.stdout ?? "" });
+  } else if (it.type === "FileChange") {
+    const files = Object.keys(it.changes ?? {});
+    const diff = files.flatMap((f) => udiff(it.changes[f].unified_diff ?? it.changes[f].content));
+    const call = state.calls.get(it.id) ?? pushCall(state, ts, it.id, "Edit", { file_path: files.join(", ") });
+    endCall(call, { error: it.status === "failed", diff: diff.length ? diff : call.diff, output: it.stdout ?? "" });
+  } else if (it.type === "McpToolCall") {
+    const call = state.calls.get(it.id) ?? pushCall(state, ts, it.id, `${it.server}.${it.tool}`, it.arguments ?? {});
+    endCall(call, { error: it.status === "failed" || Boolean(it.error), output: codexText(it.result?.content) });
+  } else if (it.type === "WebSearch") {
+    endCall(pushCall(state, ts, it.id, "WebSearch", { query: it.query ?? it.action?.query }));
+  }
+}
+
+// ---- Hermes (state.db messages rows, read by feed.py read-only):
+// {id, role: user|assistant|tool|session_meta, content, tool_calls (JSON [{id, function: {name, arguments}}]),
+//  tool_call_id, tool_name, timestamp (epoch s)}. Tool content is usually JSON: terminal
+//  {output, exit_code, error}; patch {success, diff}; else plain text.
+export function applyHermes(state, r) {
+  const ts = r.timestamp ? Math.round(r.timestamp * 1000) : null;
+  if (r.role === "user") {
+    if (r.content?.trim()) state.rows.push({ k: "user", id: `h${r.id}`, ts, text: r.content });
+  } else if (r.role === "assistant") {
+    if (r.content?.trim()) state.rows.push({ k: "assistant", id: `h${r.id}`, ts, text: r.content });
+    let calls = [];
+    try { calls = JSON.parse(r.tool_calls || "[]"); } catch {}
+    for (const c of calls) {
+      let input = {};
+      try { input = JSON.parse(c.function?.arguments || "{}"); } catch {}
+      const raw = c.function?.name ?? "tool";
+      const name = { terminal: "Bash", patch: "Edit", write_file: "Write" }[raw] ?? raw; // same cards as Claude
+      pushCall(state, ts, c.id ?? c.call_id, name, input, { diff: diffOf(name, input) });
+    }
+  } else if (r.role === "tool") {
+    const call = state.calls.get(r.tool_call_id);
+    if (!call) return;
+    let j = null;
+    try { j = JSON.parse(r.content); } catch {}
+    const exit = j && typeof j.exit_code === "number" ? j.exit_code : null;
+    const error = Boolean(j?.error) || j?.success === false || (exit !== null && exit !== 0);
+    const out = j ? String(j.output ?? j.error ?? j.content ?? "") : String(r.content ?? "");
+    endCall(call, { exit, error, output: out, diff: j?.diff ? udiff(j.diff) : call.diff });
+  }
+}
+
+export function feedHermes(state, rows) {
+  for (const r of rows) applyHermes(state, r);
+  return state;
+}
