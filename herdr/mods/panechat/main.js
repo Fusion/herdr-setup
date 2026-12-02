@@ -14,13 +14,22 @@
 // the screen and answered with arrows + enter. `panechat.submit` sends script.json {text} as if typed.
 // Scripts: `herdr-app do panechat.approve-once|approve-always|approve-deny` and `panechat.answer-<n>` (n from 1).
 
-import { View, div } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, ScrollHandle, Textarea, TextareaState } from "gpui-base";
 import { exec, hc, props, theme, settings, checking, window, readTextFile, appHome, home, nextCommand, shared, setShared } from "herdr";
 import { newState, feed, applyCodex, feedHermes } from "./rows.js";
 import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERMES_APPROVE, promptOnScreen, questionFrom,
   slashQuery, argQuery, matchCommands, matchModels, screenNote, modelArgs, modelOnScreen, withFiles,
-  cancelArgs, lastPrompt, resendPlan, pickerRows, completion, modelFromLog } from "./keys.js";
+  cancelArgs, lastPrompt, resendPlan, pickerRows, completion, modelFromLog,
+  MODE_KEY, modeOnScreen, shortCwd, rewindSelected, samePrompt, rewindChoice } from "./keys.js";
+import { newUsage, addClaude, addCodex, usageView, money, tokens } from "./usage.js";
+import { apply, nextPrompt } from "./rows.js";
+
+// Look B: the chip row under the box. Model (card 5), mode (read off a fresh screen; a click presses the harness's
+// own MODE_KEY after the target guard), folder (hc get cwd), context gauge and cost (usage.js, from the log; a chip
+// shows only what was computed). Fork from here (Claude only): Esc Esc opens Claude's rewind picker, ↑ until the
+// prompt after that reply is selected (each step re-read off the screen), Enter, then Enter on "Restore conversation".
+// Scripts: `panechat.mode` (the mode chip), `panechat.fork-<n>` (Fork on the n-th reply from the top, from 1).
 
 // Card 4e. Scroll root cause: after a poll the old code called scroll_to_item(last row), which only REVEALS a
 // row and leaves an already visible one where it is. So a streaming answer (the last row growing), a card, or a
@@ -67,10 +76,18 @@ print(json.dumps(d.get("model")))`;
 const POLL = 1500;
 const REMOTE_POLL = 5000; // ponytail: one exec per poll; sink2-lv costs ~3.4 s per exec (probe §3). Streaming follower if this feels slow.
 const HARNESS = { "claude-code": "claude", codex: "codex", hermes: "hermes" }; // hc status.app -> feed.py
+// Look A (Tern-style; the look only, drawn with gpui-kit and theme colours): an agent header (Herdr's own
+// icon, name, version from the log), the user's text in a right bubble, plain replies, dim italic thinking,
+// compact tool cards with ✓ / ✗ / spinner, and a floating rounded input box with a chip row under it.
+// Icons are Herdr's shipped table (icons/*.svg); hermes.svg is a currentColor glyph, so it is tinted.
+const AGENT = { claude: { name: "Claude Code", icon: "icons/claude.svg" }, codex: { name: "Codex", icon: "icons/codex.svg" },
+  hermes: { name: "Hermes", icon: "icons/hermes.svg", tint: true } };
+const COL = 760, THINK_LINES = 4; // the centred column's width; longer thinking starts collapsed
 
 export default class PaneChat extends View {
   init(_props, cx) {
     this.state = newState();
+    this.usage = newUsage(); // look B: token counts from the log (usage.js)
     this.cursor = 0;
     this.path = null;
     this.error = null;
@@ -80,12 +97,19 @@ export default class PaneChat extends View {
     this.queue = []; // Hermes replies held until it is idle
     this.note = null; // what the last send did, shown under the box
     if (checking()) return;
-    this.reply = TextareaState.new({ placeholder: "Reply…  (shift+Enter: new line)", rows: 1 });
-    this.reply.set_auto_grow(1, 6);
     try { cx.bind_keys([{ keystroke: "escape", action: ACT.esc, context: `${EMPTY_CTX} > Input` },
       { keystroke: "up", action: ACT.up, context: `${EMPTY_CTX} > Input` }]); } catch {} // live only while the box is empty
     try { cx.bind_keys(["up", "down", "tab", "escape"].map((k) => ({ keystroke: k, action: SLASH[k === "escape" ? "esc" : k], context: `${SLASH_CTX} > Input` }))); } catch {} // live only while the picker shows
     this.files = []; // attached local paths, shown as chips; sent (hc put first when remote) with the next reply
+    cx.spawn(async (cx) => { await this.tick(); this.makeReply(); cx.notify(); }); // the rows' first size change scrolls to the end
+    this.timers(cx);
+  }
+
+  // The reply box. Made after the first read, because its hint names the agent ("Ask Codex — …") and a
+  // TextareaState's placeholder is fixed at creation. Until then render() shows no box (this.reply unset).
+  makeReply() {
+    this.reply = TextareaState.new({ placeholder: `Ask ${this.agentName()} — / commands · @ files`, rows: 1 });
+    this.reply.set_auto_grow(1, 6);
     this.reply.on("paste_other", (_e, cx) => cx.spawn(async (cx) => { await this.paste(); cx.notify(); }));
     this.reply.on("change", (_e, cx) => { if (this.onText() || !this.reply.value() !== this.empty) cx.notify(); }); // re-key / redraw the picker
     this.reply.on("submit", (e, cx) => {
@@ -95,6 +119,9 @@ export default class PaneChat extends View {
       const edit = this.edit; this.edit = null;
       if (text.trim() || this.files.length) cx.spawn(async (cx) => { await (edit ? this.resend(text, edit) : this.send(text)); cx.notify(); });
     });
+  }
+
+  timers(cx) {
     cx.spawn(async (cx) => { // card buttons from scripts, the same path as a click
       for (;;) {
         const c = await nextCommand(), [verb, arg] = [c.split("-")[0], c.slice(c.indexOf("-") + 1)];
@@ -113,11 +140,12 @@ export default class PaneChat extends View {
         else if (verb === "unattach") this.files.splice(Number(arg) - 1, 1); // the chip's ×
         else if (verb === "pick") this.complete(Number(arg) - 1);
         else if (verb === "model") await this.switchModel(this.cmds?.models?.[Number(arg) - 1]);
+        else if (c === "mode") await this.cycleMode();
+        else if (verb === "fork") await this.fork(this.state.rows.filter((r) => r.k === "assistant")[Number(arg) - 1]);
         else this.note = `unknown panechat command "${c}"`;
         cx.notify();
       }
     });
-    cx.spawn(async (cx) => { await this.tick(); cx.notify(); }); // the rows' first size change scrolls to the end
     cx.timer.every(POLL, (cx) => {
       if (this.queue.length && !this.sending) cx.spawn(async (cx) => { await this.flush(); cx.notify(); });
       if (window()?.visible === false || this.busy) return;
@@ -137,14 +165,16 @@ export default class PaneChat extends View {
     if (!harness) throw new Error(`${t.foreground.name ?? "this program"} is not Claude Code, Codex or Hermes`);
     this.agent = { harness, pid: t.foreground.pid }; // what a reply must still find there
     this.working = t.status?.state === "working"; // Esc stops only then
+    this.cwd = shortCwd(t.cwd, addr.includes("/") ? null : home());
     await this.prompt(addr, harness, t.status);
     this.src ??= await readTextFile(`${appHome()}/mods/panechat/feed.py`);
     const on = addr.includes("/") ? addr.split("/")[0] : null;
     if (Date.now() - (this.cmdsAt ?? 0) > CMDS_MS) await this.loadCmds(harness, t.cwd, on);
     if (Date.now() - (this.modelAt ?? 0) > MODEL_MS) { // the footer is current; the log lags a switch until the next turn
       this.modelAt = Date.now();
-      const m = modelOnScreen(harness, JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text);
-      if (m !== this.screenModel) { this.screenModel = m; this.pendingChanged = true; }
+      const text = JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text;
+      const m = modelOnScreen(harness, text), mode = modeOnScreen(harness, text);
+      if (m !== this.screenModel || mode !== this.mode) { this.screenModel = m; this.mode = mode; this.pendingChanged = true; }
     }
     const r = await exec("python3", ["-c", this.src, harness, String(t.foreground.pid), String(this.cursor)], { on, timeout: 30000 });
     const d = JSON.parse(r.stdout || "{}");
@@ -170,15 +200,19 @@ export default class PaneChat extends View {
       let { harness, d } = await this.read();
       if (d.path !== this.path) { // a new session: start over from its end
         const again = this.cursor !== 0;
-        this.path = d.path; this.cursor = 0; this.state = newState();
+        this.path = d.path; this.cursor = 0; this.state = newState(); this.usage = newUsage(); this.cut = false;
         if (again) ({ harness, d } = await this.read());
       }
       const had = this.error || this.waiting !== d.waiting;
       this.error = null;
       this.waiting = d.waiting; // feed.py: no log yet; path "" until it appears, then the path change starts over
-      if (d.cursor === this.cursor) return Boolean(had) || this.pendingChanged;
+      if (d.cut) this.cut = true; // the first read skipped the log's head: Claude's summed cost would be short
+      const was = JSON.stringify(this.hermesUsage ?? null);
+      if (harness === "hermes") this.hermesUsage = d.usage ?? null;
+      if (d.cursor === this.cursor) return Boolean(had) || this.pendingChanged || was !== JSON.stringify(this.hermesUsage ?? null);
       if (harness === "hermes") feedHermes(this.state, d.rows);
-      else feed(this.state, d.chunk, harness === "codex" ? applyCodex : undefined);
+      else if (harness === "codex") feed(this.state, d.chunk, (s, o) => { applyCodex(s, o); addCodex(this.usage, o); });
+      else feed(this.state, d.chunk, (s, o) => { apply(s, o); addClaude(this.usage, o); });
       this.cursor = d.cursor;
       return true; // new data: a finished call changes an existing row, so always redraw
     } catch (e) {
@@ -394,6 +428,63 @@ export default class PaneChat extends View {
     } catch (e) { this.note = String(e.message ?? e); }
   }
 
+  // Mode chip click: the target guard, the mode on a fresh screen, then the harness's own key; re-read after.
+  async cycleMode() {
+    try {
+      const { addr, harness, state } = await this.target();
+      if (!MODE_KEY[harness]) throw new Error(`${harness} has no mode key`);
+      if (state === "blocked") throw new Error(`${addr} is waiting on a prompt; change the mode after answering it`);
+      const read = async () => modeOnScreen(harness, JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text);
+      const before = await read();
+      if (!before) throw new Error(`no mode on ${addr}'s screen; nothing sent`);
+      const r = await hc(["keys", addr, MODE_KEY[harness]]);
+      if (r.code !== 0) throw new Error(`not sent: ${(r.stderr || r.stdout).trim()}`);
+      await pause(0.6);
+      this.mode = await read(); this.note = `mode: ${before} → ${this.mode ?? "?"} in ${addr}`;
+    } catch (e) { this.note = String(e.message ?? e); }
+  }
+
+  // Fork from here on a reply (Claude only): rewind to just before the prompt that followed it, with Claude's own
+  // Esc Esc picker. Every ↑ is checked against a fresh screen; anything unexpected presses Esc and stops.
+  async fork(reply) {
+    const rows = this.state.rows, i = rows.indexOf(reply), next = i < 0 ? null : nextPrompt(rows, i);
+    let addr;
+    try {
+      if (!next) throw new Error("no later prompt to rewind to");
+      const g = await this.target(), { harness, state } = g;
+      addr = g.addr;
+      if (harness !== "claude") throw new Error(`${harness} has no rewind; fork in the terminal`);
+      if (state === "working" || state === "blocked") throw new Error(`${addr} is ${state}; fork when it is idle`);
+      const screen = async () => JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text ?? "";
+      const box = /^❯ ?(.*)$/m.exec((await screen()).split("\n").reverse().join("\n"))?.[1].trim();
+      if (box && !/^Try "/.test(box)) throw new Error(`${addr}'s input has text; clear it before forking`);
+      const skip = rows.slice(rows.indexOf(next) + 1).filter((r) => r.k === "user" && samePrompt(r.text.split("\n")[0], next.text)).length;
+      this.forking = addr;
+      for (const k of ["esc", "esc"]) { await hc(["keys", addr, k]); await pause(0.3); }
+      await pause(0.8);
+      if (rewindSelected(await screen()) === null) throw new Error("Claude's rewind picker did not open; nothing chosen");
+      let seen = 0, sel = null;
+      for (let n = 0; n < 200; n++) {
+        await hc(["keys", addr, "up"]); await pause(0.25);
+        const now = rewindSelected(await screen());
+        if (now === sel) throw new Error(`"${next.text.slice(0, 40)}" is not in Claude's rewind list`); // top reached
+        sel = now;
+        if (samePrompt(sel, next.text) && seen++ === skip) break;
+      }
+      if (!samePrompt(sel, next.text)) throw new Error("prompt not found in the rewind list");
+      await hc(["keys", addr, "enter"]); await pause(0.8);
+      const choice = rewindChoice(await screen());
+      if (choice !== "Restore conversation") throw new Error(`rewind asks "${choice ?? "?"}", not "Restore conversation"`);
+      await hc(["keys", addr, "enter"]); await pause(0.8);
+      await hc(["keys", addr, "ctrl+u"]); // Claude put the prompt back in its box: clear it, so a send isn't doubled
+      this.forking = null; this.reply?.set_value(next.text); // the prompt moves to our box, to edit and send
+      this.note = `forked ${addr} after this reply; the next prompt is back in the box`;
+    } catch (e) {
+      if (this.forking) await hc(["keys", addr, "esc"]); // close the picker; nothing was chosen
+      this.forking = null; this.note = String(e.message ?? e);
+    }
+  }
+
   // The picker (commands, or models after "/model ") or the chip's model list: up to ROWS rows around sel.
   list(t, rows, sel, label, click) {
     const from = Math.max(0, sel - ROWS + 1);
@@ -430,6 +521,31 @@ export default class PaneChat extends View {
         .on_click((_e, cx) => cx.spawn(async (cx) => { await click(); cx.notify(); })));
   }
 
+  // Fork from here under the last reply of a turn. Live only for Claude, and only when a later prompt exists.
+  forkButton(t, r) {
+    const h = this.agent?.harness, next = nextPrompt(this.state.rows, this.state.rows.indexOf(r));
+    const off = h !== "claude" ? `${this.agentName()} has no rewind to fork with; fork in the terminal`
+      : !next ? "This is the latest reply: nothing to fork yet" : this.forking ? "A fork is running" : null;
+    const n = this.state.rows.filter((x) => x.k === "assistant").indexOf(r) + 1;
+    return div().id(`pc-fork-${n}`).flex_none().px(12).py(4).rounded(14).text_size(12).border(1).border_color(t.border)
+      .text_color(off ? t.dim : t.accent ?? t.foreground).tooltip(off ?? `Rewind Claude to just before "${next.text.split("\n")[0].slice(0, 60)}" (Esc Esc)`)
+      .child("Fork from here")
+      .when(!off, (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
+        .on_click((_e, cx) => cx.spawn(async (cx) => { await this.fork(r); cx.notify(); })));
+  }
+
+  // A read-only chip; click = make it a button.
+  chip(t, id, label, tip, click) {
+    return div().id(id).flex_none().px(8).py(2).rounded(10).text_size(11.5).border(1).border_color(t.border).text_color(t.dim).tooltip(tip).child(label)
+      .when(Boolean(click), (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
+        .on_click((_e, cx) => cx.spawn(async (cx) => { await click(); cx.notify(); })));
+  }
+
+  // Cost and context from the log; each null when it can't be computed (then its chip is hidden).
+  usageNow() {
+    return usageView(this.agent?.harness, this.usage, { cut: this.cut, hermes: this.hermesUsage });
+  }
+
   card(t) {
     const p = this.pending, h = p.harness;
     const box = v_flex().gap(6).mx(14).my(6).px(10).py(8).rounded(8).bg(t.raised).border(1).border_color(t.blocked)
@@ -449,15 +565,44 @@ export default class PaneChat extends View {
       : [this.button(t, "pc-q-none", "Answer in the terminal", t.dim, true, "No choices could be read off the screen; panechat won't guess keys", null)]));
   }
 
+  agentName() { return AGENT[this.agent?.harness]?.name ?? "the agent"; }
+
+  // Top of the chat: the agent's icon, its name in large type, the version under it when the log has one.
+  header(t) {
+    const a = AGENT[this.agent?.harness];
+    if (!a) return div();
+    const icon = a.tint ? svg(a.icon).size(40).text_color(t.accent ?? t.foreground) : image(a.icon).w(40).h(40);
+    return h_flex().justify_center().items_center().gap(14).pt(28).pb(18)
+      .child(div().flex_none().child(icon))
+      .child(v_flex().child(div().text_size(30).font_semibold().text_color(t.accent ?? t.foreground).child(a.name))
+        .when(Boolean(this.state.version), (el) => el.child(div().text_size(11).text_color(t.dim).child(this.state.version))));
+  }
+
+  // Before the first message (or on an error): a "Setting up" card, the same card as a tool call.
+  setup(t) {
+    const text = this.error ?? (this.waiting ? `Waiting for the first message (${this.waiting}).` : this.path ? "No messages yet." : "Finding the session…");
+    return this.call(t, { name: `Setting up ${this.agentName()}`, summary: "", done: Boolean(this.error || this.waiting || this.path),
+      error: Boolean(this.error), output: text, plain: true });
+  }
+
+  // Status mark: ✓ done, ✗ failed, Herdr's spinner while it runs.
+  mark(t, c) {
+    if (!c.done) return svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900);
+    return div().text_color(c.error ? t.blocked : t.done).font_semibold().child(c.error ? "✗" : "✓");
+  }
+
   call(t, c) {
     const mono = settings().font_family;
-    const mark = !c.done ? "…" : c.error ? "✗" : "✓";
     const tone = !c.done ? t.working : c.error ? t.blocked : t.done;
     const exit = c.exit !== null && c.exit !== undefined ? `exit ${c.exit}` : null;
     const diff = c.diff?.slice(0, 12);
-    return v_flex().gap(2).px(8).py(5).rounded(6).bg(t.raised).border(1).border_color(t.border)
-      .child(h_flex().gap(6).items_center().text_size(11.5)
-        .child(div().flex_none().text_color(tone).font_semibold().child(mark))
+    if (c.plain) return v_flex().gap(4).px(12).py(8).rounded(10).bg(t.raised).border(1).border_color(t.border)
+      .child(h_flex().gap(8).items_center().text_size(12).child(div().flex_none().child(this.mark(t, c)))
+        .child(div().flex_1().font_semibold().text_color(t.accent ?? t.foreground).child(c.name)))
+      .child(div().pl(20).text_size(12).text_color(c.error ? t.blocked : t.dim).child(c.output));
+    return v_flex().gap(2).px(10).py(6).rounded(10).bg(t.raised).border(1).border_color(t.border)
+      .child(h_flex().gap(8).items_center().text_size(11.5)
+        .child(div().flex_none().child(this.mark(t, c)))
         .child(div().flex_none().font_semibold().text_color(t.foreground).child(c.name))
         .child(div().flex_1().truncate().text_color(t.dim).font_family(mono).child(c.summary))
         .when(Boolean(exit), (el) => el.child(div().flex_none().px(5).rounded(4).text_size(10.5).bg(tone + "26").text_color(tone).child(exit))))
@@ -469,12 +614,26 @@ export default class PaneChat extends View {
 
   row(t, r) {
     if (r.k === "user")
-      return h_flex().justify_end().child(div().max_w(560).px(10).py(6).rounded(10).bg(t.selected).text_color(t.foreground)
-        .child(TextView.markdown(`u-${r.id}`, r.text).selectable(true)));
+      return h_flex().justify_end().child(div().max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
+        .child(r.text)); // plain text sizes to its content (a TextView fills the width); look B
     if (r.k === "assistant")
-      return div().max_w(720).text_color(t.foreground).child(TextView.markdown(`a-${r.id}`, r.text).selectable(true));
+      return v_flex().gap(6).items_start().child(div().w_full().text_color(t.foreground).child(TextView.markdown(`a-${r.id}`, r.text).selectable(true)))
+        .when(nextPrompt(this.state.rows, this.state.rows.indexOf(r)) !== undefined, (el) => el.child(this.forkButton(t, r)));
+    if (r.k === "thinking") return this.thinking(t, r);
     if (r.k === "tools") return v_flex().gap(4).children(r.calls.map((c) => this.call(t, c)));
     return div().text_size(11).text_color(t.dim).child(r.text);
+  }
+
+  // Thinking: dim italics; longer than THINK_LINES lines (or ~400 chars) starts collapsed, a click opens it.
+  thinking(t, r) {
+    const long = r.text.split("\n").length > THINK_LINES || r.text.length > 400;
+    const open = !long || this.opened?.has(r.id);
+    const text = open ? r.text : r.text.split("\n").slice(0, 2).join("\n").slice(0, 240) + "…";
+    return v_flex().id(`th-${r.id}`).gap(2).text_size(12).italic().text_color(t.dim)
+      .child(div().whitespace_normal().child(text))
+      .when(long, (el) => el.cursor_pointer().on_click((_e, cx) => {
+        this.opened ??= new Set(); this.opened.has(r.id) ? this.opened.delete(r.id) : this.opened.add(r.id); cx.notify();
+      }).child(div().text_size(11).not_italic().text_color(t.accent ?? t.dim).child(open ? "show less" : "show thinking")));
   }
 
   render(cx) {
@@ -482,7 +641,7 @@ export default class PaneChat extends View {
     const rows = this.state.rows;
     return v_flex().id("panechat-root").size_full().bg(t.background).text_size(13)
       .on_drop((e, cx) => { this.drop(e.paths); cx.notify(); })
-      .child(v_flex().id("panechat-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).px(14).py(10)
+      .child(v_flex().id("panechat-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).px(24).py(10)
         .on_size_change((_s, cx) => this.follow(cx)) // the viewport shrank: a card, a taller box
         .on_scroll_wheel((_e, cx) => cx.timer.after(80, (cx) => { // read where it is once the wheel has moved it
           const o = this.scroll.offset().y, v = this.scroll.viewport_size().height, c = this.scroll.content_size().height;
@@ -490,16 +649,16 @@ export default class PaneChat extends View {
           if (this.stick) this.unseen = false;
           cx.notify();
         }))
-        .child(v_flex().id("panechat-rows").gap(10).on_size_change((_s, cx) => this.follow(cx)) // new rows, a row growing
-          .children(rows.length ? rows.map((r) => this.row(t, r))
-            : [div().text_color(t.dim).child(this.error ?? (this.waiting ? `Waiting for the first message (${this.waiting}).` : this.path ? "No messages yet." : "Finding the session…"))]))
+        .child(v_flex().id("panechat-rows").w_full().max_w(COL).mx_auto().gap(12).on_size_change((_s, cx) => this.follow(cx)) // new rows, a row growing
+          .child(this.header(t))
+          .children(rows.length ? rows.map((r) => this.row(t, r)) : [this.setup(t)]))
         .child(div().id("panechat-end").h(1)))
       .when(Boolean(this.unseen && !this.stick), (el) => el.child(h_flex().justify_center().py(2).child(
         this.button(t, "pc-new", "↓ new", t.accent ?? t.working, false, "Jump to the newest message",
           () => { this.stick = true; this.unseen = false; this.scroll.scroll_to_item(1); }))))
       .when(Boolean(this.error && rows.length), (el) => el.child(div().px(14).py(4).text_size(11).text_color(t.blocked).child(this.error)))
       .when(Boolean(this.pending), (el) => el.child(this.card(t)))
-      .when(Boolean(this.reply), (el) => el.child(v_flex().px(14).py(8).gap(4).border_t(1).border_color(t.border)
+      .when(Boolean(this.reply), (el) => el.child(v_flex().w_full().max_w(COL).mx_auto().px(14).pt(4).pb(12).gap(6) // floating: no rule above
         .when(Boolean(this.pick), (el) => el.child(this.list(t, this.pick.rows, this.sel,
           (r) => this.pick.kind === "cmd" ? [`/${r.name}`, r.hint ? `${r.hint}  ${r.description ?? ""}` : r.description] : [r.value, r.label],
           (i) => this.complete(i))))
@@ -512,7 +671,12 @@ export default class PaneChat extends View {
             .child(div().id(`pc-unattach-${i}`).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.blocked)).child("×")
               .on_click((_e, cx) => { this.files.splice(i, 1); cx.notify(); }))))
           .when(Boolean(this.pasteOff), (el) => el.child(this.button(t, "pc-paste-off", "image paste off", t.dim, true, this.pasteOff, null)))))
-        .child(div().id("pc-box").w_full().px(10).py(6).rounded(8).bg(t.raised).border(1).border_color(t.border)
+        .when(Boolean(this.usageNow().ctx), (el) => { const g = this.usageNow().ctx; // the context gauge: a thin bar over the box
+          return el.child(v_flex().gap(2).px(14).child(h_flex().text_size(10.5).text_color(t.dim)
+            .child(div().flex_1().child(`${g.pct}% context`)).child(div().child(tokens(g.window))))
+            .child(div().w_full().h(2).rounded(1).bg(t.border).child(div().h(2).rounded(1).w(`${Math.min(100, g.pct)}%`)
+              .bg(g.pct >= 80 ? t.blocked : t.accent ?? t.working)))); })
+        .child(div().id("pc-box").w_full().px(14).py(10).rounded(14).bg(t.raised).border(1).border_color(t.border).shadow_lg()
           .when((this.empty = !this.reply.value()), (el) => el.key_context(EMPTY_CTX)) // Esc and ↑ are ours only while empty
           .when(Boolean(this.pick), (el) => el.key_context(SLASH_CTX)) // ↑↓ Tab Esc drive the picker while it shows
           .on_action(SLASH.up, (_e, cx) => { this.sel = (this.sel + this.pick.rows.length - 1) % this.pick.rows.length; cx.notify(); })
@@ -521,11 +685,18 @@ export default class PaneChat extends View {
           .on_action(SLASH.esc, (_e, cx) => { this.pickOff = this.reply.value(); this.pick = null; cx.notify(); })
           .on_action(ACT.esc, (_e, cx) => { if (this.working) cx.spawn(async (cx) => { await this.stop(); cx.notify(); }); else cx.propagate(); })
           .on_action(ACT.up, (_e, cx) => cx.spawn(async (cx) => { await this.up(); cx.notify(); }))
-          .child(Textarea.new(this.reply).w_full()))
-        .child(h_flex().gap(8).items_center()
+          .child(Textarea.new(this.reply).w_full().border_0().bg(t.raised)))
+        .child(h_flex().id("pc-chips").gap(8).px(4).items_center() // the chip row under the box; card B adds chips here
           .child(this.button(t, "pc-model", `${this.screenModel ?? this.logModel ?? "model ?"} ▾`, t.dim, !this.cmds?.models?.length,
             this.cmds?.models?.length ? "Switch this session's model (sends the harness's own /model <name>)" : "No model list read for this agent yet",
             () => { this.models = !this.models; }))
-          .when(Boolean(this.note), (el) => el.child(div().flex_1().text_size(11).text_color(this.queue.length ? t.working : t.dim).child(this.note))))));
+          .when(Boolean(this.mode), (el) => el.child(this.chip(t, "pc-mode", this.mode,
+            MODE_KEY[this.agent?.harness] ? `Permission mode, read off ${props()?.for}'s screen. Click: ${MODE_KEY[this.agent.harness]} (the agent's own key)` : "Permission mode (this agent has no key to change it)",
+            MODE_KEY[this.agent?.harness] ? () => this.cycleMode() : null)))
+          .when(Boolean(this.cwd), (el) => el.child(div().flex_none().max_w(260).truncate().text_size(11.5).text_color(t.dim).child(`⌂ ${this.cwd}`)))
+          .when(Boolean(this.note), (el) => el.child(div().flex_1().truncate().text_size(11).text_color(this.queue.length ? t.working : t.dim).child(this.note)))
+          .when(!this.note, (el) => el.child(div().flex_1()))
+          .when(this.usageNow().cost !== null, (el) => el.child(this.chip(t, "pc-cost", money(this.usageNow().cost),
+            this.agent?.harness === "hermes" ? "Hermes' own cost estimate for this session" : "List-price cost of this session's calls, from the log (usage.js PRICES)", null))))));
   }
 }

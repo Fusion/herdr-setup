@@ -201,6 +201,35 @@ export function pickerRows(cmds, text) {
 // The box text after picking a row: "/name " (the arg picker follows for /model) or the full model command.
 export const completion = (harness, kind, row) => kind === "cmd" ? `/${row.name} `
   : `/model ${row.value}${harness === "hermes" && row.provider ? ` --provider ${row.provider}` : ""}`;
+// ---- look B: mode chip, folder chip, Claude's rewind (pure; main.js reads the screen and runs the hc args) ----
+// Permission mode off a fresh screen, live on t12v/t12w/t12x (2026-12-01). Claude's footer always names it and
+// shift+tab cycles manual -> accept edits -> plan -> auto. Codex names only a non-default mode ("Plan mode
+// (⇧tab to cycle)"); shift+tab toggles Plan, so its footer line with no label = Default. Hermes shows none: no chip.
+export const MODE_KEY = { claude: "shift+tab", codex: "shift+tab" };
+export function modeOnScreen(harness, text) {
+  const s = String(text ?? "").split("\n").slice(-8).join("\n");
+  if (harness === "claude") return /(?:⏵⏵|⏸) (.+?) on\b/.exec(s)?.[1] ?? null; // "⏵⏵ accept edits on (shift+tab…"
+  if (harness === "codex") return /(?:^|\s{2}|· )(\w+(?: \w+)?) mode \(⇧tab/m.exec(s)?.[1] ?? (/Context \d+% left/.test(s) ? "Default" : null);
+  return null;
+}
+// The agent's cwd with the home folder as ~ (this Mac's home, or a remote /home/<u>, /Users/<u>, /root).
+export const shortCwd = (cwd, home) => !cwd ? null : home && (cwd === home || cwd.startsWith(home + "/")) ? "~" + cwd.slice(home.length)
+  : cwd.replace(/^(\/Users\/[^/]+|\/home\/[^/]+|\/root)(?=\/|$)/, "~");
+// Claude's Esc Esc rewind picker (live on t12v): a "Rewind" header, one row per prompt, "❯" on the selected
+// row; the cursor starts on "(current)". -> the selected row's text, or null when the picker is not on screen.
+export function rewindSelected(text) {
+  const lines = String(text ?? "").split("\n"), at = lines.map((l) => /^\s*Rewind\s*$/.test(l)).lastIndexOf(true);
+  if (at < 0 || !lines.slice(at).some((l) => /Esc to cancel/.test(l))) return null;
+  return lines.slice(at + 1).map((l) => /^\s*❯ (.+?)\s*$/.exec(l)?.[1]).find(Boolean) ?? null;
+}
+// A picker row shows the prompt's first line, maybe cut with "…".
+export function samePrompt(row, prompt) {
+  const r = String(row ?? "").replace(/…$/, "").trim(), p = String(prompt ?? "").split("\n")[0].trim();
+  return Boolean(r) && (r === p || (String(row).endsWith("…") && p.startsWith(r)));
+}
+// The confirm step names the prompt and numbers its choices; -> the selected choice's label, or null.
+export const rewindChoice = (text) => /Restore to the point before/.test(text ?? "") ? /^\s*❯ \d+\. (.+?)\s*$/m.exec(text)?.[1] ?? null : null;
+
 // Claude with no status line (pg1): the model of the last assistant line in the new log chunk, else null.
 export function modelFromLog(chunk) {
   let m = null;

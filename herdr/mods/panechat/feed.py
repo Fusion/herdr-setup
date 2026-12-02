@@ -77,7 +77,8 @@ def tail(path, cursor):
         data = data[data.find(b"\n") + 1:]  # drop the cut first line
         start = size - len(data)
     end = data.rfind(b"\n") + 1  # whole lines only: a line being written waits for the next read
-    return {"path": path, "cursor": start + end, "chunk": data[:end].decode("utf-8", "replace")}
+    # cut: the first read skipped the log's head, so a cost summed from it would be short (main.js hides it)
+    return {"path": path, "cursor": start + end, "chunk": data[:end].decode("utf-8", "replace"), "cut": bool(start) and not cursor}
 
 
 def hermes(pid, cursor):
@@ -88,20 +89,23 @@ def hermes(pid, cursor):
     if not os.path.exists(link):
         raise Waiting("Hermes has not started its session yet")
     sid = json.load(open(link))["session_id"]
-    q = ("SELECT id, role, content, tool_calls, tool_call_id, tool_name, timestamp FROM messages"
+    q = ("SELECT id, role, content, tool_calls, tool_call_id, tool_name, timestamp, reasoning FROM messages"
          " WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id")
     for db in [HOME + "/.hermes/state.db"] + sorted(glob.glob(HOME + "/.hermes/profiles/*/state.db")):
         con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)  # read-only: never writes to ~/.hermes
         try:
             if not con.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone():
                 continue
-            cols = ["id", "role", "content", "tool_calls", "tool_call_id", "tool_name", "timestamp"]
+            cols = ["id", "role", "content", "tool_calls", "tool_call_id", "tool_name", "timestamp", "reasoning"]
             rows = [dict(zip(cols, r)) for r in con.execute(q, (sid, cursor))]
+            # look B: Hermes' own token counts and cost estimate for the session (cost/context chips)
+            u = con.execute("SELECT model, estimated_cost_usd, cost_status, model_config FROM sessions WHERE id = ?", (sid,)).fetchone()
         finally:
             con.close()
         if not cursor:
             rows = rows[-LAST:]
-        return {"path": "%s#%s" % (db, sid), "cursor": rows[-1]["id"] if rows else cursor, "rows": rows}
+        usage = dict(zip(["model", "estimated_cost_usd", "cost_status", "model_config"], u))
+        return {"path": "%s#%s" % (db, sid), "cursor": rows[-1]["id"] if rows else cursor, "rows": rows, "usage": usage}
     raise Waiting("Hermes saves its session on the first message")
 
 

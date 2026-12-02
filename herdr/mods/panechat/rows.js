@@ -2,6 +2,8 @@
 // Row shape follows flockbook-modfeed's `row` (k: "user" | "assistant" | "tools" | "note",
 // id, ts, text, calls); see THIRD_PARTY_NOTICES.md. Calls carry what a compact card needs:
 // name, summary, done, error, exit (Bash), diff lines (Edit/Write/MultiEdit), output.
+// Look A (Tern style): k "thinking" rows (the model's reasoning, drawn dim italic) and state.version
+// (the harness version from its log, for the chat header). Empty or encrypted reasoning makes no row.
 
 const TRIM = 600; // ponytail: output is cut for the card; full output stays in the terminal.
 
@@ -66,25 +68,52 @@ function finishCall(state, o, b) {
 }
 
 // One parsed jsonl object into the state.
+// Look B: a rewind (Esc Esc, or panechat's Fork) appends the next prompt with a parentUuid from BEFORE the last
+// typed prompt (seen 16 times in real logs). Rows remember their line number (at); such a prompt drops the
+// abandoned branch first. ponytail: a tools row started before the fork point keeps calls added after it.
 export function apply(state, o) {
-  if (!o || o.isSidechain || (o.type !== "user" && o.type !== "assistant")) return;
+  if (!o || o.isSidechain) return;
+  if (o.uuid) (state.at ??= new Map()).set(o.uuid, (state.n = (state.n ?? 0) + 1));
+  if (o.type !== "user" && o.type !== "assistant") return;
+  const n = state.rows.length;
+  applyMsg(state, o);
+  for (let i = n; i < state.rows.length; i++) state.rows[i].at = state.n;
+}
+
+function applyMsg(state, o) {
+  if (o.version) state.version = o.version;
   const ts = Date.parse(o.timestamp) || null;
   const content = o.message?.content;
   if (o.type === "user" && typeof content === "string") {
     const text = unwrap(content);
-    if (isHuman(o, text)) state.rows.push({ k: "user", id: o.uuid, ts, text });
+    if (!isHuman(o, text)) return;
+    const p = state.at?.get(o.parentUuid);
+    if (p && p < (state.lastUser ?? 0)) state.rows = state.rows.filter((r) => (r.at ?? 0) <= p);
+    state.lastUser = state.n;
+    state.rows.push({ k: "user", id: o.uuid, ts, text });
     return;
   }
   if (!Array.isArray(content)) return;
   content.forEach((b, i) => {
     if (b.type === "tool_use") addCall(state, o, b);
     else if (b.type === "tool_result") finishCall(state, o, b);
+    else if (b.type === "thinking" && b.thinking?.trim()) state.rows.push({ k: "thinking", id: `${o.uuid}-${i}`, ts, text: b.thinking });
     else if (b.type === "text" && o.type === "assistant" && b.text.trim()) state.rows.push({ k: "assistant", id: `${o.uuid}-${i}`, ts, text: b.text });
     else if (b.type === "text" && o.type === "user") {
       if (/^\[Request interrupted/.test(b.text)) state.rows.push({ k: "note", id: `${o.uuid}-${i}`, ts, text: "Interrupted" });
       else if (isHuman(o, b.text)) state.rows.push({ k: "user", id: `${o.uuid}-${i}`, ts, text: b.text });
     }
   });
+}
+
+// Fork from here on rows[i] (an assistant reply): the user row that follows its turn. undefined = not the end of a
+// turn (another reply follows first: no button); null = the latest reply (nothing to rewind).
+export function nextPrompt(rows, i) {
+  for (let j = i + 1; j < rows.length; j++) {
+    if (rows[j].k === "user") return rows[j];
+    if (rows[j].k === "assistant") return undefined;
+  }
+  return null;
 }
 
 // Feed a chunk of the file (any split); a trailing partial line waits for the next chunk.
@@ -125,6 +154,7 @@ export function applyCodex(state, o) {
   const p = o?.payload;
   if (!p) return;
   const ts = Date.parse(o.timestamp) || null;
+  if (o.type === "session_meta" && p.cli_version) state.version = p.cli_version;
   if (o.type === "response_item") {
     if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
       let text = codexText(p.content);
@@ -156,7 +186,9 @@ export function applyCodex(state, o) {
   }
   if (o.type !== "event_msg" || p.type !== "item_completed") return;
   const it = p.item ?? {};
-  if (it.type === "CommandExecution") {
+  const said = (it.summary_text ?? []).join("\n").trim(); // usually [] (encrypted): then no row
+  if (it.type === "Reasoning" && said) state.rows.push({ k: "thinking", id: it.id ?? `r-${o.ordinal ?? ts}`, ts, text: said });
+  else if (it.type === "CommandExecution") {
     const cmd = Array.isArray(it.command) ? it.command[it.command.length - 1] : String(it.command ?? "");
     const call = state.calls.get(it.id) ?? pushCall(state, ts, it.id, "Bash", { command: cmd });
     endCall(call, { exit: it.exit_code ?? null, error: it.status === "failed" || (it.exit_code ?? 0) !== 0, output: it.aggregated_output ?? it.stdout ?? "" });
@@ -182,6 +214,7 @@ export function applyHermes(state, r) {
   if (r.role === "user") {
     if (r.content?.trim()) state.rows.push({ k: "user", id: `h${r.id}`, ts, text: r.content });
   } else if (r.role === "assistant") {
+    if (r.reasoning?.trim()) state.rows.push({ k: "thinking", id: `h${r.id}-t`, ts, text: r.reasoning });
     if (r.content?.trim()) state.rows.push({ k: "assistant", id: `h${r.id}`, ts, text: r.content });
     let calls = [];
     try { calls = JSON.parse(r.tool_calls || "[]"); } catch {}
