@@ -25,7 +25,7 @@
               "id": "spaces",
               "type": "block",
               "content": {
-                "mod": "spaces-panechat"
+                "mod": "spaces-sidebar"
               },
               "size": {
                 "weight": 1
@@ -42,6 +42,17 @@
                 "weight": 1
               },
               "min": 90
+            },
+            {
+              "id": "pull-requests",
+              "type": "block",
+              "content": {
+                "mod": "prs"
+              },
+              "size": {
+                "weight": 1.2
+              },
+              "min": 140
             }
           ]
         },
@@ -197,14 +208,31 @@
           "gap": 8
         },
         {
-          "id": "status",
-          "type": "block",
-          "content": {
-            "mod": "workspace-status-panechat"
-          },
+          "id": "status-row",
+          "type": "row",
           "size": {
             "px": 28
-          }
+          },
+          "resizable": false,
+          "children": [
+            {
+              "id": "back-forward",
+              "type": "block",
+              "size": {
+                "px": 76
+              },
+              "content": {
+                "mod": "back-and-forward"
+              }
+            },
+            {
+              "id": "status",
+              "type": "block",
+              "content": {
+                "mod": "workspace-status-panechat"
+              }
+            }
+          ]
         }
       ],
       "resizable": false

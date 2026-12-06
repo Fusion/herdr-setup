@@ -1,0 +1,67 @@
+--- a/main.js
++++ b/main.js
+@@ -20,7 +20,7 @@
+ 
+ import { View, div, svg } from "gpui-kit";
+ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+-import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
++import { spaces, machines, panes, agents, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, layoutOptions, props, home, nextCommand, notify, checking } from "herdr";
+ import * as model from "./model.js";
+ import * as opening from "./open.js";
+ import * as external from "./external-apps.js";
+@@ -31,6 +31,27 @@
+ import { PALETTE, DEFAULT_COLOR, lettersOn, markFill } from "./colors.js";
+ 
+ const MOD = "spaces-sidebar";
++
++// panechat (Chris's patch): agents parked behind a chat pane carry core label panechat.chat=<chat pane id>
++// (set by panechat-header); they have no pane, so agents() and the space's status miss them. Same rule as
++// spaces-panechat, agent-cards and theeyes. {k: terminal, p: chat pane}.
++function parked() {
++  const ps = new Map(panes().map((p) => [p.pane, p]));
++  return terminals().flatMap((k) => {
++    const id = k.state === "live" && k.labels?.["panechat.chat"];
++    const p = id && ps.get(k.address.slice(0, k.address.lastIndexOf("/") + 1) + id);
++    return p ? [{ k, p }] : [];
++  });
++}
++// ponytail: "done" counts until herdr.seen reaches its turn (what Herdr's own seen tracking writes).
++const word = (k) => k.status === "error" ? "blocked" : k.status === "done" && k.labels?.["herdr.seen"] === String(k.turn) ? "idle" : k.status;
++const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
++// A space's parked agents, shaped like agents() entries; and its status with them counted.
++function parkedIn(w) {
++  const tabs = new Set((w.tabs ?? []).map((c) => c.id));
++  return parked().filter(({ p }) => tabs.has(p.tab)).map(({ k }) => ({ address: k.address, status: word(k) }));
++}
++const withParked = (w) => parkedIn(w).map((a) => a.status).reduce((a, b) => (RANK[b] ?? 0) > (RANK[a] ?? 0) ? b : a, w.status);
+ const machineOf = model.machineOf;
+ // The machine new folders go on when nothing else says: the shown space's.
+ const here = () => spaces().find((s) => s.active)?.machine ?? null;
+@@ -948,7 +969,7 @@
+     const d = this.drag, o = this.over;
+     const aimed = o?.on === "folder" && o.id === f.id;
+     const into = aimed && o.pos === "into";
+-    const urgent = f.folded ? ["blocked", "done"].find((s) => inside.some((w) => w.status === s)) : null;
++    const urgent = f.folded ? ["blocked", "done"].find((s) => inside.some((w) => withParked(w) === s)) : null;
+     const active = f.folded && inside.some((w) => w.active);
+     const toggle = () => this.change((m) => model.setFolded(m, f.id, !f.folded));
+     const open = () => this.menu("folder", { id: f.id });
+@@ -1085,7 +1106,8 @@
+     const letters = lettersOn();
+     const fill = markFill(t, (shared("space.colors") ?? {})[w.id], letters);
+     const own = this.stackMap[w.id] ?? [];
+-    const mine = agents().filter((a) => a.space === w.id);
++    const listed = agents().filter((a) => a.space === w.id), seen = new Set(listed.map((a) => a.address));
++    const mine = [...listed, ...parkedIn(w).filter((a) => !seen.has(a.address))]; // panechat: parked agents count too
+     const sessions = mine.length;
+     // An idle agent marked unread in the agents list (mark-agents-unread) counts as done here too.
+     const unread = shared("agents.unread") ?? {};
+@@ -1249,7 +1271,7 @@
+       .child(letters ? div().size(18).flex_none().child(this.letterMark(label, fill))
+         : emoji ? div().text_size(14).child(emoji)
+         : div().size(14).rounded(5).bg(fill).opacity(w.active ? 1 : 0.75))
+-      .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
++      .child(div().absolute().right(2).text_size(10).text_color(tone(t, withParked(w))).child(glyph(withParked(w)))));
+   }
+ 
+   // A color for each space that has none, the least used first. A space no longer listed loses its
