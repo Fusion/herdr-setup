@@ -1,0 +1,47 @@
+# what: Tab dots and names count agents parked in Chat view
+# upstream: herdr 0.1.20 mods/tabs
+--- a/main.js
++++ b/main.js
+@@ -1,6 +1,6 @@
+ import { View, div, svg, image } from "gpui-kit";
+ import { h_flex, ScrollHandle } from "gpui-base";
+-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
++import { spaces, panes, terminals, run, openOverlay, theme, window, shared, layout, settings } from "herdr";
+ 
+ function find(node, id) {
+   if (node?.id === id) return node;
+@@ -27,6 +27,20 @@
+   return (tab.name === prog || !tab.named) && telling ? live : base;
+ }
+ 
++// panechat: agents parked behind a chat pane carry core label panechat.chat=<chat pane id> (set by
++// panechat-header); they have no pane, so agents()/panes()/tab status miss them. {k: terminal, p: chat pane}.
++function parked() {
++  const ps = new Map(panes().map((p) => [p.pane, p]));
++  return terminals().flatMap((k) => {
++    const id = k.state === "live" && k.labels?.["panechat.chat"];
++    const p = id && ps.get(k.address.slice(0, k.address.lastIndexOf("/") + 1) + id);
++    return p ? [{ k, p }] : [];
++  });
++}
++// ponytail: "done" counts until herdr.seen reaches its turn (what Herdr's own seen tracking writes).
++const word = (k) => k.status === "error" ? "blocked" : k.status === "done" && k.labels?.["herdr.seen"] === String(k.turn) ? "idle" : k.status;
++const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
++
+ export default class Tabs extends View {
+   init() {
+     this.pressed = null;
+@@ -101,8 +115,11 @@
+     const stop = (_e, cx) => cx.stop_propagation();
+     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+       .on_mouse_down("left", stop).on_click(action).child(label);
+-    const item = (c, i) => {
+-      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
++    const chats = parked();
++    const item = (c0, i) => {
++      const mine = chats.filter(({ p }) => p.tab === c0.id).map(({ k }) => ({ ...k, status: word(k) }));
++      const c = { ...c0, status: [c0.status, ...mine.map(k => k.status)].reduce((a, b) => (RANK[b] ?? 0) > (RANK[a] ?? 0) ? b : a, null) };
++      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? (mine[0] && { ...mine[0], terminal: mine[0].address }) ?? panes().find(p => p.tab === c.id);
+       const program = lead?.program;
+       const name = label(c, lead);
+       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)

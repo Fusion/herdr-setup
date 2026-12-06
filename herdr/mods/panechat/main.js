@@ -24,6 +24,7 @@ import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERME
   MODE_KEY, modeOnScreen, shortCwd, rewindSelected, samePrompt, rewindChoice } from "./keys.js";
 import { newUsage, addClaude, addCodex, usageView, money, tokens } from "./usage.js";
 import { apply, nextPrompt } from "./rows.js";
+import { FixDialog, banner, bannerInit } from "./fixui.js"; // "Fix sidebar for Chat view": opened with no `for`
 
 // Look B: the chip row under the box. Model (card 5), mode (read off a fresh screen; a click presses the harness's
 // own MODE_KEY after the target guard), folder (hc get cwd), context gauge and cost (usage.js, from the log; a chip
@@ -86,6 +87,7 @@ const COL = 760, THINK_LINES = 4; // the centred column's width; longer thinking
 
 export default class PaneChat extends View {
   init(_props, cx) {
+    if (!props()?.for) { this.fix = new FixDialog(); this.fix.init(cx); return; } // the palette's dialog, not a chat
     this.state = newState();
     this.usage = newUsage(); // look B: token counts from the log (usage.js)
     this.cursor = 0;
@@ -103,6 +105,7 @@ export default class PaneChat extends View {
     this.files = []; // attached local paths, shown as chips; sent (hc put first when remote) with the next reply
     cx.spawn(async (cx) => { await this.tick(); this.makeReply(); cx.notify(); }); // the rows' first size change scrolls to the end
     this.timers(cx);
+    bannerInit(this, cx);
   }
 
   // The reply box. Made after the first read, because its hint names the agent ("Ask Codex — …") and a
@@ -141,6 +144,7 @@ export default class PaneChat extends View {
         else if (verb === "pick") this.complete(Number(arg) - 1);
         else if (verb === "model") await this.switchModel(this.cmds?.models?.[Number(arg) - 1]);
         else if (c === "mode") await this.cycleMode();
+        else if (verb === "fix") {} // the fix dialog's (fixui.js)
         else if (verb === "fork") await this.fork(this.state.rows.filter((r) => r.k === "assistant")[Number(arg) - 1]);
         else this.note = `unknown panechat command "${c}"`;
         cx.notify();
@@ -638,9 +642,11 @@ export default class PaneChat extends View {
 
   render(cx) {
     const t = theme();
-    const rows = this.state.rows;
+    if (this.fix) return this.fix.render(t, (...a) => this.button(...a));
+    const rows = this.state.rows, fixBanner = banner(this, t, (...a) => this.button(...a));
     return v_flex().id("panechat-root").size_full().bg(t.background).text_size(13)
       .on_drop((e, cx) => { this.drop(e.paths); cx.notify(); })
+      .when(Boolean(fixBanner), (el) => el.child(fixBanner))
       .child(v_flex().id("panechat-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).px(24).py(10)
         .on_size_change((_s, cx) => this.follow(cx)) // the viewport shrank: a card, a taller box
         .on_scroll_wheel((_e, cx) => cx.timer.after(80, (cx) => { // read where it is once the wheel has moved it

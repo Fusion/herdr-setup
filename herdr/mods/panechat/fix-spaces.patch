@@ -1,0 +1,42 @@
+# what: Space status dots count agents parked in Chat view
+# upstream: herdr 0.1.20 mods/spaces
+--- a/main.js
++++ b/main.js
+@@ -5,8 +5,27 @@
+ 
+ import { View, div, svg } from "gpui-kit";
+ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
++import { spaces, machines, panes, terminals, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+ 
++// panechat: agents parked behind a chat pane carry core label panechat.chat=<chat pane id> (set by
++// panechat-header); they have no pane, so agents()/panes()/tab status miss them. {k: terminal, p: chat pane}.
++function parked() {
++  const ps = new Map(panes().map((p) => [p.pane, p]));
++  return terminals().flatMap((k) => {
++    const id = k.state === "live" && k.labels?.["panechat.chat"];
++    const p = id && ps.get(k.address.slice(0, k.address.lastIndexOf("/") + 1) + id);
++    return p ? [{ k, p }] : [];
++  });
++}
++// ponytail: "done" counts until herdr.seen reaches its turn (what Herdr's own seen tracking writes).
++const word = (k) => k.status === "error" ? "blocked" : k.status === "done" && k.labels?.["herdr.seen"] === String(k.turn) ? "idle" : k.status;
++const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
++// A space's status with its parked agents counted.
++function withParked(w) {
++  const tabs = new Set((w.tabs ?? []).map((c) => c.id));
++  return parked().filter(({ p }) => tabs.has(p.tab)).map(({ k }) => word(k)).reduce((a, b) => (RANK[b] ?? 0) > (RANK[a] ?? 0) ? b : a, w.status);
++}
++
+ function find(node, id) {
+   if (node?.id === id) return node;
+   for (const child of node?.children ?? []) {
+@@ -532,7 +551,7 @@
+       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+       .on_click(() => run("space.select", { id: w.id }))
+       .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
+-      .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
++      .child(div().absolute().right(5).text_color(tone(t, withParked(w))).child(glyph(withParked(w)))));
+   }
+ 
+   render() {

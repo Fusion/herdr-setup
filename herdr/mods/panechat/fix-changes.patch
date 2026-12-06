@@ -1,0 +1,36 @@
+# what: Changes follows the folder of a pane in Chat view
+# upstream: herdr 0.1.20 mods/changes
+--- a/main.js
++++ b/main.js
+@@ -1,6 +1,6 @@
+ import { View, div } from "gpui-kit";
+ import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
+-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
++import { spaces, panes, terminals, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+ 
+ // The panels share data in one VM, but their host tasks belong to separate copies.
+ const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+@@ -46,11 +46,22 @@
+   return null;
+ }
+ 
++// panechat: agents parked behind a chat pane carry core label panechat.chat=<chat pane id> (set by
++// panechat-header); they have no pane, so agents()/panes()/tab status miss them. {k: terminal, p: chat pane}.
++function parked() {
++  const ps = new Map(panes().map((p) => [p.pane, p]));
++  return terminals().flatMap((k) => {
++    const id = k.state === "live" && k.labels?.["panechat.chat"];
++    const p = id && ps.get(k.address.slice(0, k.address.lastIndexOf("/") + 1) + id);
++    return p ? [{ k, p }] : [];
++  });
++}
+ function location() {
+   const space = spaces().find((s) => s.active), f = focused();
+   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
++  const chat = pane?.mod === "panechat" ? parked().find(({ p }) => p.pane === pane.pane)?.k : null;
++  return { cwd: pane?.cwd || chat?.cwd || f?.cwd || space?.folder, on };
+ }
+ const key = () => JSON.stringify(location());
+ // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):

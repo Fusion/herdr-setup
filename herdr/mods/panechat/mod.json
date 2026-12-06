@@ -1,1 +1,4 @@
-{ "place": "none", "title": "Pane chat" }
+{ "place": "none", "title": "Pane chat",
+  "overlay": { "width": 520, "height": 380 },
+  "palette": [{ "title": "Fix sidebar for Chat view", "command": "mod.open", "args": { "name": "panechat" },
+    "words": "panechat chat parked agents sidebar tabs spaces patch" }] }

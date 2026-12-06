@@ -71,16 +71,35 @@ def prune(m: dict, alive) -> dict:
     return {k: v for k, v in m.items() if v.get("pid") and alive(v["pid"])}
 
 
-def muse_pane(ls: dict):
-    """Pane id of the hermes terminal in SPACE, or None."""
+MUSE_LABEL = "muse.role=muse"  # set once by hand: `hc label <The Muse's terminal> muse.role=muse`
+
+
+def muse_pane(ls: dict, muse: list):
+    """Pane to split beside The Muse, or None. Pure.
+
+    ls: `herdr-app ls`. muse: `hc get --json` of each live hermes terminal labelled MUSE_LABEL.
+    The Muse is picked by that label, not "first hermes in SPACE": other hermes terminals share the
+    space, and The Muse's own one is parked (no pane, not in `herdr-app ls`) while in panechat Chat
+    view. A parked terminal carries panechat.chat=<chat pane id>; split beside that pane then.
+    Chat panes are mod panes and `herdr-app ls` doesn't list them: a stale id fails pane.split, which
+    on_spawned logs and skips.
+    """
+    if len(muse) != 1:
+        log.warning("herdr-panes: %d live %s terminals labelled %s, want 1", len(muse), AGENT, MUSE_LABEL)
+        return None
+    addr, labels = muse[0].get("address"), muse[0].get("labels") or {}
     for sp in ls.get("spaces", []):
-        if sp.get("name") != SPACE:
-            continue
         for tab in sp.get("tabs", []):
             for t in tab.get("terminals", []):
-                if t.get("app") == AGENT:
+                if t.get("terminal") == addr:
                     return t.get("pane")
-    return None
+    return labels.get("panechat.chat") or None
+
+
+def _muse_terms() -> list:
+    ls = _run_json("hc", "ls", "--json", "--label", MUSE_LABEL)
+    return [_run_json("hc", "get", t["address"], "--json") for t in ls.get("terminals", [])
+            if t.get("agent") == AGENT and t.get("state") == "live"]
 
 
 # ---- herdr + hooks ---------------------------------------------------------------------------
@@ -123,12 +142,15 @@ def on_spawned(task_id: str = "", assignee=None, worker_pid=None, **_):
     if not herdr_available():
         return
     try:
-        pane = muse_pane(_herdr("ls"))
+        pane = muse_pane(_herdr("ls"), _muse_terms())
         if not pane:
-            log.warning("herdr-panes: no %s pane in space %r; skipping %s", AGENT, SPACE, task_id)
+            log.warning("herdr-panes: no pane for The Muse (%s); skipping %s", MUSE_LABEL, task_id)
             return
+        was = _herdr("status").get("focused_pane")  # pane.split moves focus to the new pane
         out = _herdr("do", "pane.split", "--direction", "right", "--pane", pane,
                      "--argv", json.dumps(_pane_cmd(task_id, worker_pid)))
+        if was:
+            _herdr("do", "pane.focus", "--pane", was)
         new, label = out["pane"], f"{assignee}: {_title(task_id)}"
         _herdr("do", "pane.rename", "--pane", new, "--name", label)
         # Chris's pane-chat header shows the terminal's shepherdr.name label, not the pane name.
@@ -499,10 +521,15 @@ def _selftest():
     assert load_map(p) == {"t_a": {"pane": "p1", "pid": 101}, "t_b": {"pane": "p2", "pid": 102}}
     assert pop(m, "t_a") == "p1" and pop(m, "t_a") is None and list(m) == ["t_b"]
     assert prune({"x": {"pane": "p", "pid": 1}, "y": {"pane": "q", "pid": 2}}, lambda pid: pid == 2) == {"y": {"pane": "q", "pid": 2}}
-    ls = {"spaces": [{"name": "Other", "tabs": [{"terminals": [{"app": "hermes", "pane": "nope"}]}]},
-                     {"name": SPACE, "tabs": [{"terminals": [{"app": "claude-code", "pane": "c"},
-                                                             {"app": "hermes", "pane": "muse"}]}]}]}
-    assert muse_pane(ls) == "muse" and muse_pane({}) is None
+    ls = {"spaces": [{"name": SPACE, "tabs": [{"terminals": [{"terminal": "t103", "app": "hermes", "pane": "other"},
+                                                             {"terminal": "t6m", "app": "hermes", "pane": "muse"}]}]}]}
+    muse = [{"address": "t6m", "labels": {}}]
+    assert muse_pane(ls, muse) == "muse" and muse_pane({}, []) is None
+    assert muse_pane(ls, muse * 2) is None  # ambiguous: skip, don't guess
+    # parked in Chat view: no pane in ls, split beside its chat pane, never beside t103
+    parked = [{"address": "t6m", "labels": {"panechat.chat": "pchat"}}]
+    ls["spaces"][0]["tabs"][0]["terminals"].pop()
+    assert muse_pane(ls, parked) == "pchat" and muse_pane(ls, muse) is None
     # mirror state mapping
     assert slug("Work In Progress") == "work-in-progress" and slug("amd-ml / 2") == "amd-ml-2" and slug("") == "unknown"
     assert task_want(None)[0] == "archived"

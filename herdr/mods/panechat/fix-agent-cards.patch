@@ -1,0 +1,52 @@
+# what: Agent cards list agents in Chat view; clicking one focuses its chat
+# upstream: https://github.com/dougcunha/herdr-mods.git 1dc4507b2ae755b4a6fb6178ba5662d2b8f3ec12 agent-cards-app/mods/agent-cards
+--- a/main.js
++++ b/main.js
+@@ -73,6 +73,27 @@
+   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
+ };
+ 
++// panechat (Chris's patch): a terminal flipped to Chat is parked, so it has no pane and agents()
++// drops it. panechat labels it panechat.chat=<chat pane> in herdr-core: list it again, in the place
++// of that chat pane (clicking the card focuses the chat pane).
++const chatPane = (k) => k.address.slice(0, k.address.lastIndexOf("/") + 1) + k.labels["panechat.chat"];
++function withChats(list) {
++  const have = new Set(list.map((a) => a.address));
++  const parked = terminals().filter((k) => k.state === "live" && k.labels?.["panechat.chat"] && !have.has(k.address));
++  if (!parked.length) return list;
++  const ps = new Map(panes().map((p) => [p.pane, p]));
++  const tabs = new Map(spaces().flatMap((s) => s.tabs.map((tab) => [tab.id, { s, tab }])));
++  return [...list, ...parked.flatMap((k) => {
++    const p = ps.get(chatPane(k)), at = p && tabs.get(p.tab);
++    if (!at) return [];
++    const st = k.status === "error" ? "blocked" : k.status;
++    return [{ address: k.address, pane: p.pane, space: at.s.id, space_name: at.s.name, tab: p.tab, tab_index: at.tab.index,
++      tab_name: at.tab.name, status: ["working", "blocked", "done", "idle"].includes(st) ? st : "idle",
++      app: k.report?.app ?? k.agent ?? null, program: k.program, title: k.title ?? "", pane_name: p.name, cwd: k.cwd ?? null,
++      seq: k.status_ms ?? 0, pinned: Boolean(k.labels?.["herdr.pinned"]), focused: p.focused }];
++  })];
++}
++
+ const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
+ 
+ // The pane that names a tab: its first agent, else its focused terminal, else its first terminal.
+@@ -183,8 +204,8 @@
+   syncWaiting(cx, again = false) {
+     if (!waitingOn()) { this.waitSig = null; return; }
+     const turns = new Map(terminals().map((x) => [x.address, x.turn]));
+-    const candidates = agents().filter((a) => a.app === "claude-code" && (a.status === "done" || a.status === "idle"))
+-      .map((a) => ({ address: a.address, turn: turns.get(a.address), cwd: panes().find((p) => p.pane === a.pane)?.cwd ?? null }));
++    const candidates = withChats(agents()).filter((a) => a.app === "claude-code" && (a.status === "done" || a.status === "idle"))
++      .map((a) => ({ address: a.address, turn: turns.get(a.address), cwd: panes().find((p) => p.pane === a.pane)?.cwd ?? a.cwd ?? null }));
+     const sig = candidates.map((c) => `${c.address}:${c.turn}`).join("|");
+     if (sig === this.waitSig && !again) return;
+     if (this.waitBusy) { this.waitSig = null; return; } // look again on the next render
+@@ -501,7 +522,7 @@
+     const t = { ...base, waiting: base.ansi5 || base.accent };
+     const now = Date.now();
+     this.syncWaiting(cx);
+-    const list = this.withWaiting([...agents()]);
++    const list = this.withWaiting(withChats([...agents()]));
+     this.track(list, now);
+     this.listed = new Map(list.map((a) => [a.address, a.status]));
+     const all = terminals();

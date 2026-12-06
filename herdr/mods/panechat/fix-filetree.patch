@@ -1,0 +1,49 @@
+# what: Files follows a pane in Chat view, and Send to agent finds its agent
+# upstream: https://github.com/cybertron288/herdr-mods.git 34e7c3348e954fd0a1147b846898db8c3e37e526 filetree/mods/filetree
+--- a/main.js
++++ b/main.js
+@@ -7,7 +7,7 @@
+ import { View, div, svg, image } from "gpui-kit";
+ import { v_flex, h_flex, Editor, EditorState, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, TextView } from "gpui-base";
+ import ICONS from "./icons.js"; // copied from the file-icons mod (mods cannot import across folders)
+-import { spaces, panes, agents, focused, exec, readTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared } from "herdr";
++import { spaces, panes, agents, terminals, focused, exec, readTextFile, watchFolder, theme, settings, window, layout, home, appHome, props, run, notify, openOverlay, closeOverlay, shared, setShared } from "herdr";
+ 
+ const NAME = "filetree";
+ const ICON = (name) => `mods/${NAME}/${name}.svg`;
+@@ -140,10 +140,21 @@
+ // ── where to look ──────────────────────────────────────────────────────────────────────
+ // The focused pane's folder; when the focused pane is a mod (this tree opened as a pane,
+ // say), the first terminal beside it.
++// panechat: agents parked behind a chat pane carry core label panechat.chat=<chat pane id> (set by
++// panechat-header); they have no pane, so agents()/panes()/tab status miss them. {k: terminal, p: chat pane}.
++function parked() {
++  const ps = new Map(panes().map((p) => [p.pane, p]));
++  return terminals().flatMap((k) => {
++    const id = k.state === "live" && k.labels?.["panechat.chat"];
++    const p = id && ps.get(k.address.slice(0, k.address.lastIndexOf("/") + 1) + id);
++    return p ? [{ k, p }] : [];
++  });
++}
+ function location() {
+   const space = spaces().find((s) => s.active), f = focused();
+   let pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+-  if (pane && !pane.terminal) pane = panes().find((p) => p.tab === pane.tab && p.terminal && p.cwd) ?? null;
++  if (pane?.mod === "panechat") pane = parked().find(({ p }) => p.pane === pane.pane)?.k ?? pane; // its parked agent
++  if (pane && !pane.terminal && !pane.address) pane = panes().find((p) => p.tab === pane.tab && p.terminal && p.cwd) ?? null;
+   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+   return { cwd: pane?.cwd || f?.cwd || space?.folder || null, on };
+ }
+@@ -261,10 +272,10 @@
+ // clipboard back. The agent's pane takes the keyboard so the question can follow.
+ function sendToAgent(cx, abs) {
+   const f = focused(), fp = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+-  const inTab = agents().filter((a) => a.tab === f?.tab);
++  const inTab = [...agents(), ...parked().map(({ k, p }) => ({ address: k.address, tab: p.tab, focused: p.focused, cwd: k.cwd }))].filter((a) => a.tab === f?.tab);
+   const address = (fp?.status && fp.terminal) || (inTab.find((a) => a.focused) ?? inTab[0])?.address || agents().find((a) => a.focused)?.address;
+   if (!address) { notify({ title: "No agent in this tab", body: "Start one, then send the path again", level: "warning", timeout: 3000 }); return; }
+-  const cwd = panes().find((p) => p.terminal === address)?.cwd;
++  const cwd = panes().find((p) => p.terminal === address)?.cwd ?? inTab.find((a) => a.address === address)?.cwd;
+   const rel = relTo(cwd, abs), path = rel || abs;
+   const text = `@${/\s/.test(path) ? `"${path}"` : path} `;
+   const before = cx.read_from_clipboard();

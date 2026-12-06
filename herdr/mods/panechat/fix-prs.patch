@@ -1,0 +1,36 @@
+# what: PR rows still show, and find, an agent parked in Chat view
+# upstream: https://github.com/PostHog/herdr.git 55a57286709f6372d4612c9ff51add20ce8e5c9c pull-requests/mods/prs
+--- a/claude.js
++++ b/claude.js
+@@ -1,9 +1,30 @@
+-import { run, spaces, agents, panes, exec, hc, shared, setShared, knownAgents, notify } from "herdr";
++import { run, spaces, agents as liveAgents, terminals, panes, exec, hc, shared, setShared, knownAgents, notify } from "herdr";
+ import { config, loadConfig } from "./config.js";
+ import { launchClaudeInCheckout } from "./runner.js";
+ 
+ export const CLAUDE_ICON = "icons/claude.svg";
+ 
++// panechat (Chris's patch): a terminal flipped to Chat is parked, so it has no pane and agents()
++// drops it. panechat labels it panechat.chat=<chat pane> in herdr-core: list it again, in the place
++// of that chat pane, so a parked agent still shows on its PR row and is found for the PR.
++const chatPane = (k) => k.address.slice(0, k.address.lastIndexOf("/") + 1) + k.labels["panechat.chat"];
++function agents() {
++  const list = liveAgents();
++  const have = new Set(list.map((a) => a.address));
++  const parked = terminals().filter((k) => k.state === "live" && k.labels?.["panechat.chat"] && !have.has(k.address));
++  if (!parked.length) return list;
++  const ps = new Map(panes().map((p) => [p.pane, p]));
++  const tabs = new Map(spaces().flatMap((s) => s.tabs.map((tab) => [tab.id, { s, tab }])));
++  return [...list, ...parked.flatMap((k) => {
++    const p = ps.get(chatPane(k)), at = p && tabs.get(p.tab);
++    if (!at) return [];
++    const st = k.status === "error" ? "blocked" : k.status;
++    return [{ address: k.address, pane: p.pane, space: at.s.id, space_name: at.s.name, tab: p.tab, tab_index: at.tab.index,
++      tab_name: at.tab.name, status: ["working", "blocked", "done", "idle"].includes(st) ? st : "idle",
++      app: k.report?.app ?? k.agent ?? null, program: k.program, title: k.title ?? "", pane_name: p.name }];
++  })];
++}
++
+ const DEFAULT_BRANCHES = new Set(["main", "master"]);
+ const LAUNCH_TTL_MS = 30000;
+ 
