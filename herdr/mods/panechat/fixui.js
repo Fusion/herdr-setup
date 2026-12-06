@@ -3,7 +3,7 @@
 // Scripts: `panechat.fix-ok` / `panechat.fix-cancel` press the dialog's buttons.
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, run, appHome, readTextFile, writeTextFile, layout, shared, setShared, props, closeOverlay, openOverlay, nextCommand, checking } from "herdr";
+import { exec, run, appHome, readTextFile, writeTextFile, layout, shared, setShared, props, closeOverlay, openOverlay, nextCommand, checking, window } from "herdr";
 import { scan, fixAll } from "./fix.js";
 
 const SEEN = "panechat.fix.seen"; // the banner hides for this layout + todo: "Not now", or what a fix had to skip
@@ -16,10 +16,17 @@ export const io = () => ({
 const sig = (todo) => `${shared("layout")}:${todo.map((t) => t.mod).join(",")}`;
 const openDialog = () => openOverlay({ mod: "panechat", kind: "dialog", width: 520, height: 380 });
 
-// Chat view: a quiet scan on start (reads only; also during `herdr-app check` nothing is written).
+// Chat view: a quiet scan on start and then every RESCAN ms, so the banner follows the shown layout and
+// the mods' files (a layout switch keeps pane mods alive; a fix lands in other files). Reads only; nothing
+// runs during `herdr-app check`. Called from init() only: a timer started later is what check's
+// "stranded" warning is about.
+// ponytail: Herdr has no layout-change event, so this polls; a few file reads per tick. Use an event if one ships.
+const RESCAN = 5000;
 export function bannerInit(view, cx) {
   if (checking()) return;
-  cx.spawn(async (cx) => { try { view.fixTodo = await scan(io(), layout()); } catch { view.fixTodo = []; } cx.notify(); });
+  const rescan = (cx) => cx.spawn(async (cx) => { try { view.fixTodo = await scan(io(), layout()); } catch { view.fixTodo = []; } cx.notify(); });
+  rescan(cx);
+  cx.timer.every(RESCAN, (cx) => { if (window()?.visible !== false) rescan(cx); });
 }
 export function banner(view, t, button) {
   const todo = view.fixTodo;
