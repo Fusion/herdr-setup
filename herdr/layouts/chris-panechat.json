@@ -25,21 +25,13 @@
               "id": "spaces",
               "type": "block",
               "content": {
-                "mod": "spaces-sidebar"
+                "mod": "better-sidebar",
+                "props": {
+                  "view": "lists"
+                }
               },
               "size": {
-                "weight": 1
-              },
-              "min": 90
-            },
-            {
-              "id": "agents",
-              "type": "block",
-              "content": {
-                "mod": "agent-cards"
-              },
-              "size": {
-                "weight": 1
+                "weight": 2
               },
               "min": 90
             },

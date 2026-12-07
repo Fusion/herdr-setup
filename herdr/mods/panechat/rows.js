@@ -5,6 +5,8 @@
 // Look A (Tern style): k "thinking" rows (the model's reasoning, drawn dim italic) and state.version
 // (the harness version from its log, for the chat header). Empty or encrypted reasoning makes no row.
 
+import { samePrompt } from "./keys.js";
+
 const TRIM = 600; // ponytail: output is cut for the card; full output stays in the terminal.
 
 export function newState() {
@@ -80,10 +82,17 @@ export function apply(state, o) {
   for (let i = n; i < state.rows.length; i++) state.rows[i].at = state.n;
 }
 
+// A context compaction: one small dim divider instead of the injected summary prompt (two in a row merge).
+function compacted(state, id, ts) {
+  if (state.rows.at(-1)?.k !== "compact") state.rows.push({ k: "compact", id, ts, text: "Context compacted" });
+}
+
 function applyMsg(state, o) {
   if (o.version) state.version = o.version;
   const ts = Date.parse(o.timestamp) || null;
   const content = o.message?.content;
+  // Claude marks the summary prompt it injects after /compact or auto-compact (seen in 131 of 131 logs here).
+  if (o.type === "user" && o.isCompactSummary) return compacted(state, o.uuid, ts);
   if (o.type === "user" && typeof content === "string") {
     const text = unwrap(content);
     if (!isHuman(o, text)) return;
@@ -155,6 +164,7 @@ export function applyCodex(state, o) {
   if (!p) return;
   const ts = Date.parse(o.timestamp) || null;
   if (o.type === "session_meta" && p.cli_version) state.version = p.cli_version;
+  if (o.type === "compacted") return compacted(state, `c-${o.ordinal ?? ts}`, ts); // Codex's own compaction item
   if (o.type === "response_item") {
     if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
       let text = codexText(p.content);
@@ -209,8 +219,17 @@ export function applyCodex(state, o) {
 // {id, role: user|assistant|tool|session_meta, content, tool_calls (JSON [{id, function: {name, arguments}}]),
 //  tool_call_id, tool_name, timestamp (epoch s)}. Tool content is usually JSON: terminal
 //  {output, exit_code, error}; patch {success, diff}; else plain text.
+// Hermes stores no flag feed.py can rely on for every version: its compressor writes fixed prefixes, and
+// hermes-agent session_rules/turns.py says "content string is the authoritative marker". The handoff
+// (SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX, merged PRIOR CONTEXT) becomes the divider; the restated in-flight
+// request and the no-user-turn continuation are copies the compressor wrote, not something typed: dropped.
+const HERMES_HANDOFF = /^\[(CONTEXT COMPACTION — REFERENCE ONLY\]|CONTEXT SUMMARY\]:|PRIOR CONTEXT — for reference only; not a new message\])/;
+const HERMES_REPLAY = /^(\[STILL IN PROGRESS — this is the active request, restated after the compaction boundary|Continue from the compressed conversation context above\. This marker exists because)/;
+
 export function applyHermes(state, r) {
   const ts = r.timestamp ? Math.round(r.timestamp * 1000) : null;
+  if ((r.role === "user" || r.role === "assistant") && HERMES_HANDOFF.test(r.content ?? "")) return compacted(state, `h${r.id}`, ts);
+  if (r.role === "user" && HERMES_REPLAY.test(r.content ?? "")) return;
   if (r.role === "user") {
     if (r.content?.trim()) state.rows.push({ k: "user", id: `h${r.id}`, ts, text: r.content });
   } else if (r.role === "assistant") {
@@ -240,4 +259,24 @@ export function applyHermes(state, r) {
 export function feedHermes(state, rows) {
   for (const r of rows) applyHermes(state, r);
   return state;
+}
+
+// ---- Optimistic user rows: the sent text shows at once (dimmed) until the agent's log has it.
+// `before` = ids of the user rows already there at send time, so a resend of the same text never settles
+// against the older bubble. Each new log row settles one optimistic row (the oldest that matches).
+// A "/" command is logged as harness markup (<command-name>), never as a user row: no optimistic row for it.
+export const PENDING_MS = 60000;
+export const optimistic = (rows, text, now) => /^\s*\//.test(text) || !text.trim() ? null
+  : { k: "user", id: `sent-${now}`, ts: now, text, pending: true, before: new Set(rows.filter((r) => r.k === "user").map((r) => r.id)) };
+
+// -> the optimistic rows still waiting: not yet in the log. A row expires PENDING_MS after sending, but not while
+// the agent is working (`busy`): a Hermes prompt can reach state.db only when its turn ends.
+export function settle(rows, waiting, now, busy = false) {
+  const used = new Set();
+  return waiting.filter((p) => {
+    if (!busy && now - p.ts > PENDING_MS) return false;
+    const hit = rows.find((r) => r.k === "user" && !p.before.has(r.id) && !used.has(r.id) && samePrompt(r.text.split("\n")[0], p.text));
+    if (hit) used.add(hit.id);
+    return !hit;
+  });
 }

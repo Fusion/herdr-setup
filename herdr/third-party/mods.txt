@@ -11,3 +11,4 @@ sheepdog     https://github.com/kccarlos/herdr-sheepdog.git  v0.1.31  mods/sheep
 back-and-forward  https://github.com/stefanoginella/herdr-powertools.git  7fd433c3b2514e5e7c6a2642b7190592fe3da21a  packages/back-and-forward/mods/back-and-forward  -  -
 spaces-sidebar  https://github.com/stefanoginella/herdr-powertools.git  7fd433c3b2514e5e7c6a2642b7190592fe3da21a  packages/spaces-sidebar/mods/spaces-sidebar  spaces-sidebar.patch  -
 prs             https://github.com/PostHog/herdr.git  55a57286709f6372d4612c9ff51add20ce8e5c9c  pull-requests/mods/prs  prs.patch  -
+better-sidebar  https://github.com/munza/herdr-mods.git  35425e69d48523e8d90cfb7611524b0af8827e24  better-sidebar/mods/better-sidebar  better-sidebar.patch  -

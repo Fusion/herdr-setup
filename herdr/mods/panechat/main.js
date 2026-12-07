@@ -17,7 +17,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, ScrollHandle, Textarea, TextareaState } from "gpui-base";
 import { exec, hc, props, theme, settings, checking, window, readTextFile, appHome, home, nextCommand, shared, setShared } from "herdr";
-import { newState, feed, applyCodex, feedHermes } from "./rows.js";
+import { newState, feed, applyCodex, feedHermes, optimistic, settle } from "./rows.js";
 import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERMES_APPROVE, promptOnScreen, questionFrom,
   slashQuery, argQuery, matchCommands, matchModels, screenNote, modelArgs, modelOnScreen, withFiles,
   cancelArgs, lastPrompt, resendPlan, pickerRows, completion, modelFromLog,
@@ -98,6 +98,7 @@ export default class PaneChat extends View {
     this.stick = true; // follow new output while the view sits at the end
     this.queue = []; // Hermes replies held until it is idle
     this.note = null; // what the last send did, shown under the box
+    this.sentRows = []; // optimistic user rows (rows.js optimistic/settle): shown dimmed until the log has them
     if (checking()) return;
     try { cx.bind_keys([{ keystroke: "escape", action: ACT.esc, context: `${EMPTY_CTX} > Input` },
       { keystroke: "up", action: ACT.up, context: `${EMPTY_CTX} > Input` }]); } catch {} // live only while the box is empty
@@ -131,7 +132,9 @@ export default class PaneChat extends View {
         if (verb === "approve" && HERMES_APPROVE[arg]) await this.approve(arg);
         else if (verb === "answer") await this.answer(this.pending?.question?.choices?.[Number(arg) - 1]);
         else if (c === "submit") { // as if typed + Enter (an ↑ edit included)
-          const text = JSON.parse(await readTextFile(SCRIPT)).text ?? this.reply?.value() ?? "", edit = this.edit; // no text: the box as is
+          const s = JSON.parse(await readTextFile(SCRIPT));
+          if (s.for && s.for !== props()?.for) continue; // script.json {for}: only that chat sends (tests never reach another chat)
+          const text = s.text ?? this.reply?.value() ?? "", edit = this.edit; // no text: the box as is
           this.edit = null; this.reply?.set_value("");
           await (edit ? this.resend(text, edit) : this.send(text));
         }
@@ -151,6 +154,8 @@ export default class PaneChat extends View {
       }
     });
     cx.timer.every(POLL, (cx) => {
+      const n = this.sentRows.length; // drop optimistic rows the log now has, or that timed out
+      if (n && (this.sentRows = settle(this.state.rows, this.sentRows, Date.now(), this.working)).length !== n) cx.notify();
       if (this.queue.length && !this.sending) cx.spawn(async (cx) => { await this.flush(); cx.notify(); });
       if (window()?.visible === false || this.busy) return;
       const addr = props()?.for ?? "";
@@ -218,6 +223,7 @@ export default class PaneChat extends View {
       else if (harness === "codex") feed(this.state, d.chunk, (s, o) => { applyCodex(s, o); addCodex(this.usage, o); });
       else feed(this.state, d.chunk, (s, o) => { apply(s, o); addClaude(this.usage, o); });
       this.cursor = d.cursor;
+      this.sentRows = settle(this.state.rows, this.sentRows, Date.now(), this.working); // same redraw: no doubled bubble
       return true; // new data: a finished call changes an existing row, so always redraw
     } catch (e) {
       const changed = this.error !== String(e.message ?? e);
@@ -308,6 +314,8 @@ export default class PaneChat extends View {
       const go = () => hc(replyArgs(addr, text));
       const r = harness === "claude" && /^\/model\s+\S/.test(text.trim()) ? await this.sessionOnly(addr, go) : await go();
       if (r.code === 0) { this.sent = text; if (files) this.files = []; } // what ↑ loads; chips go once sent
+      const o = r.code === 0 && optimistic(this.state.rows, text, Date.now()); // the bubble shows now, not when logged
+      if (o) { this.sentRows.push(o); this.stick = true; }
       this.note = r.code === 0 ? `sent to ${addr}${files ? ` with ${files} file${files > 1 ? "s" : ""}` : ""}` : `not sent: ${(r.stderr || r.stdout).trim()}`;
     } catch (e) { this.note = String(e.message ?? e); }
   }
@@ -619,7 +627,11 @@ export default class PaneChat extends View {
   row(t, r) {
     if (r.k === "user")
       return h_flex().justify_end().child(div().max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
+        .when(Boolean(r.pending), (el) => el.opacity(0.55)) // sent, not in the agent's log yet
         .child(r.text)); // plain text sizes to its content (a TextView fills the width); look B
+    if (r.k === "compact") // the harness compacted its context: a divider, not the injected summary prompt
+      return h_flex().gap(8).items_center().text_size(10.5).text_color(t.dim)
+        .child(div().flex_1().h(1).bg(t.border)).child(div().flex_none().child(r.text)).child(div().flex_1().h(1).bg(t.border));
     if (r.k === "assistant")
       return v_flex().gap(6).items_start().child(div().w_full().text_color(t.foreground).child(TextView.markdown(`a-${r.id}`, r.text).selectable(true)))
         .when(nextPrompt(this.state.rows, this.state.rows.indexOf(r)) !== undefined, (el) => el.child(this.forkButton(t, r)));
@@ -643,7 +655,7 @@ export default class PaneChat extends View {
   render(cx) {
     const t = theme();
     if (this.fix) return this.fix.render(t, (...a) => this.button(...a));
-    const rows = this.state.rows, fixBanner = banner(this, t, (...a) => this.button(...a));
+    const rows = this.state.rows.concat(this.sentRows), fixBanner = banner(this, t, (...a) => this.button(...a));
     return v_flex().id("panechat-root").size_full().bg(t.background).text_size(13)
       .on_drop((e, cx) => { this.drop(e.paths); cx.notify(); })
       .when(Boolean(fixBanner), (el) => el.child(fixBanner))

@@ -69,6 +69,8 @@ ok((await scan(io, after)).length === 0, "a second scan finds nothing to fix");
 // A renamed copy keeps its own fix even when its mod.json says cloned_from a shipped mod (spaces-sidebar does).
 ok(knownOf("spaces-sidebar-x", '{"cloned_from":{"name":"spaces"}}') === "spaces-sidebar", "a spaces-sidebar copy gets the spaces-sidebar fix, not spaces");
 ok(knownOf("mytabs", '{"cloned_from":{"name":"tabs"}}') === "tabs", "a renamed clone is still known by cloned_from");
+// better-sidebar's fix lives in a subfolder file, not main.js.
+ok(todo.find((t) => t.key === "better-sidebar")?.file === "views/agents.js", "better-sidebar is fixed in views/agents.js");
 // A version the fix doesn't fit is skipped, not forced.
 const odd = join(home, "mods", "filetree", "main.js");
 writeFileSync(odd, "// a newer filetree\n");

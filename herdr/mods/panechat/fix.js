@@ -6,7 +6,7 @@
 // patch(file, patchFile) -> {code, stdout} (the patched text on stdout, nothing written), run(cmd, args), sleep(ms) }.
 
 export const SHIPPED = ["tabs", "spaces", "workspace-status", "changes"]; // Herdr's: replaced on update, so fixed as a clone
-export const KNOWN = [...SHIPPED, "agent-cards", "filetree", "spaces-sidebar", "prs"]; // other people's: patched in place
+export const KNOWN = [...SHIPPED, "agent-cards", "filetree", "spaces-sidebar", "prs", "better-sidebar"]; // other people's: patched in place
 export const MARK = "panechat.chat"; // a fixed file reads this label; that is how a fix is detected, never by name
 
 // Every mod a layout tree names (blocks, pane headers, floats), once each.

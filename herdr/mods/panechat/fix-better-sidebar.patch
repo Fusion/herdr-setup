@@ -1,0 +1,46 @@
+# what: Better Sidebar lists agents in Chat view (Agents tab and under each space); clicking one focuses its chat
+# upstream: https://github.com/munza/herdr-mods.git 35425e69d48523e8d90cfb7611524b0af8827e24 better-sidebar/mods/better-sidebar
+--- a/views/agents.js
++++ b/views/agents.js
+@@ -68,6 +68,32 @@
+   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
+ }
+ const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
++// panechat (Chris's patch): a terminal flipped to Chat is parked, so it has no pane and agents()
++// drops it. panechat labels it panechat.chat=<chat pane> in herdr-core: list it again, in the slot
++// of that chat pane (a click focuses the chat pane). `all` is terminals(), already read.
++const chatPane = (k) => k.address.slice(0, k.address.lastIndexOf("/") + 1) + k.labels["panechat.chat"];
++function withChats(list, all) {
++  const have = new Set(list.map((a) => a.address));
++  const parked = all.filter((k) => k.state === "live" && k.labels?.["panechat.chat"] && !have.has(k.address));
++  if (!parked.length) return list;
++  const ps = panes();
++  const at = new Map(ps.map((p, i) => [p.pane, i]));
++  const tabs = new Map(spaces().flatMap((s) => (s.tabs ?? []).map((tab) => [tab.id, { s, tab }])));
++  const out = [...list];
++  for (const k of parked) {
++    const i = at.get(chatPane(k)), p = ps[i], w = p && tabs.get(p.tab);
++    if (!w) continue;
++    const st = k.status === "error" ? "blocked" : k.status;
++    const a = { address: k.address, pane: p.pane, space: w.s.id, space_name: w.s.name, tab: p.tab, tab_index: w.tab.index,
++      tab_name: w.tab.name, status: ["working", "blocked", "done", "idle"].includes(st) ? st : "idle", since: k.status_ms ?? null,
++      app: k.report?.app ?? k.agent ?? null, program: k.program, title: k.title ?? "", pane_name: p.name ?? null,
++      seq: k.status_ms ?? 0, pinned: Boolean(k.labels?.["herdr.pinned"]), focused: Boolean(p.focused) };
++    // Before the first agent whose pane comes after the chat pane, so it keeps its place.
++    const j = out.findIndex((b) => (at.get(b.pane) ?? -1) > i);
++    out.splice(j < 0 ? out.length : j, 0, a);
++  }
++  return out;
++}
+ // A sub-agent without a pane isn't in agents(): its raw word, error counting as
+ // blocked. It's never done: it reports to its parent, and the parent's done is the news.
+ const kidStatus = (k, listed) => {
+@@ -441,7 +467,7 @@
+     const sort = sortOf();
+     const all = terminals();
+     const now = Date.now();
+-    const unordered = agents();
++    const unordered = withChats(agents(), all);
+     this.listed = new Map(unordered.map((a) => [a.address, a.status]));
+     this.track(unordered, now);
+     this.migratePins(all);
