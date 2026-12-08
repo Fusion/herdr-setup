@@ -629,6 +629,10 @@ export default class PaneChat extends View {
       return h_flex().justify_end().child(div().max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
         .when(Boolean(r.pending), (el) => el.opacity(0.55)) // sent, not in the agent's log yet
         .child(r.text)); // plain text sizes to its content (a TextView fills the width); look B
+    if (r.k === "answer") // the user's pick on an agent's question (rows.js answered): dim question, bold answer
+      return h_flex().justify_end().child(v_flex().gap(2).max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
+        .children(r.pairs.flatMap((p, i) => [div().when(i > 0, (el) => el.mt(4)).text_size(11.5).text_color(t.dim).child(p.q),
+          div().font_semibold().child(p.a)])));
     if (r.k === "compact") // the harness compacted its context: a divider, not the injected summary prompt
       return h_flex().gap(8).items_center().text_size(10.5).text_color(t.dim)
         .child(div().flex_1().h(1).bg(t.border)).child(div().flex_none().child(r.text)).child(div().flex_1().h(1).bg(t.border));

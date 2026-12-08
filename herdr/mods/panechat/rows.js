@@ -67,6 +67,21 @@ function finishCall(state, o, b) {
     exit: call.name === "Bash" ? (m ? Number(m[1]) : b.is_error ? null : 0) : null,
     diff: diffOf(call.name, call.input, o.toolUseResult),
   });
+  if (call.name === "AskUserQuestion") { // the picked answers live only here, never as a typed prompt
+    const ans = o.toolUseResult?.answers ?? {}; // {question text: label or typed "Other" text}
+    answered(state, `${o.uuid}-ans`, Date.parse(o.timestamp) || null, (call.input.questions ?? [])
+      .map((q) => ({ q: q.question, a: ans[q.question] ?? null, why: "skipped" }))); // a dismissed picker answers none
+  }
+}
+
+// Answers to an agent's question (Claude AskUserQuestion, Hermes clarify): one k "answer" row with a
+// {q, a} pair per answered question, and a dim note when some got none. Not k "user", so the optimistic
+// settle, Fork and the user-row lookups never take it for a typed prompt.
+function answered(state, id, ts, list) {
+  const pairs = list.filter((x) => typeof x.a === "string" && x.a.trim());
+  if (pairs.length) state.rows.push({ k: "answer", id, ts, pairs });
+  const miss = list.find((x) => !pairs.includes(x));
+  if (miss) state.rows.push({ k: "note", id: `${id}-none`, ts, text: `No answer (${miss.why})` });
 }
 
 // One parsed jsonl object into the state.
@@ -253,6 +268,10 @@ export function applyHermes(state, r) {
     const error = Boolean(j?.error) || j?.success === false || (exit !== null && exit !== 0);
     const out = j ? String(j.output ?? j.error ?? j.content ?? "") : String(r.content ?? "");
     endCall(call, { exit, error, output: out, diff: j?.diff ? udiff(j.diff) : call.diff });
+    // clarify: {responses: [{question, status: answered|skipped|unanswered, user_response}], outcome: submitted|timed_out|...}
+    if (call.name === "clarify" && Array.isArray(j?.responses)) answered(state, `h${r.id}-ans`, ts, j.responses.map((x) => ({
+      q: x.question, a: x.status === "answered" ? x.user_response : null,
+      why: x.status === "skipped" || j.outcome === "submitted" ? "skipped" : String(j.outcome || "unanswered").replace(/_/g, " ") })));
   }
 }
 
