@@ -26,7 +26,6 @@ from pathlib import Path
 log = logging.getLogger("herdr-panes")
 
 MAP_PATH = Path.home() / "Tmp/the-muse/data/herdr-panes.json"
-LOG_DIR = Path.home() / ".hermes/kanban/logs"
 KANBAN_DB = Path.home() / ".hermes/kanban.db"
 SPACE = "Work In Progress"
 AGENT = "hermes"
@@ -71,21 +70,34 @@ def prune(m: dict, alive) -> dict:
     return {k: v for k, v in m.items() if v.get("pid") and alive(v["pid"])}
 
 
-MUSE_LABEL = "muse.role=muse"  # set once by hand: `hc label <The Muse's terminal> muse.role=muse`
+MUSE_LABEL = "muse.role=muse"  # optional tiebreaker only, when two default-profile CLIs are open
+REGISTRY = Path.home() / ".hermes/runtime/active_sessions.json"  # default profile's live sessions
+
+
+def muse_terms(terms: list, cli_ttys: set) -> list:
+    """The Muse's terminal(s): live hermes terminals whose tty runs a default-profile `hermes` CLI. Pure.
+
+    terms: `hc get --json` of each live hermes terminal plus its "tty". cli_ttys: ttys of the CLI
+    entries in the default profile's session registry (other profiles keep their own registry).
+    Two matches: narrow by MUSE_LABEL; the caller skips unless exactly one is left.
+    """
+    hit = [t for t in terms if t.get("tty") and t["tty"] in cli_ttys]
+    k, v = MUSE_LABEL.split("=")
+    return [t for t in hit if (t.get("labels") or {}).get(k) == v] if len(hit) > 1 else hit
 
 
 def muse_pane(ls: dict, muse: list):
     """Pane to split beside The Muse, or None. Pure.
 
-    ls: `herdr-app ls`. muse: `hc get --json` of each live hermes terminal labelled MUSE_LABEL.
-    The Muse is picked by that label, not "first hermes in SPACE": other hermes terminals share the
+    ls: `herdr-app ls`. muse: muse_terms() result.
+    The Muse is picked by its session registry, not "first hermes in SPACE": other hermes terminals share the
     space, and The Muse's own one is parked (no pane, not in `herdr-app ls`) while in panechat Chat
     view. A parked terminal carries panechat.chat=<chat pane id>; split beside that pane then.
     Chat panes are mod panes and `herdr-app ls` doesn't list them: a stale id fails pane.split, which
     on_spawned logs and skips.
     """
     if len(muse) != 1:
-        log.warning("herdr-panes: %d live %s terminals labelled %s, want 1", len(muse), AGENT, MUSE_LABEL)
+        log.warning("herdr-panes: %d live %s terminals run a default-profile CLI, want 1", len(muse), AGENT)
         return None
     addr, labels = muse[0].get("address"), muse[0].get("labels") or {}
     for sp in ls.get("spaces", []):
@@ -96,10 +108,30 @@ def muse_pane(ls: dict, muse: list):
     return labels.get("panechat.chat") or None
 
 
+def _ttys(pids) -> dict:
+    """pid -> tty name (e.g. ttys014) via one `ps`; pids without a tty are left out."""
+    pids = [str(int(p)) for p in pids if p]
+    if not pids:
+        return {}
+    out = subprocess.run(["ps", "-o", "pid=,tty=", "-p", ",".join(pids)], capture_output=True, text=True,
+                         timeout=5, stdin=subprocess.DEVNULL).stdout
+    return {int(p): t for p, t in (ln.split() for ln in out.splitlines() if len(ln.split()) == 2)
+            if t not in ("?", "??")}
+
+
 def _muse_terms() -> list:
-    ls = _run_json("hc", "ls", "--json", "--label", MUSE_LABEL)
-    return [_run_json("hc", "get", t["address"], "--json") for t in ls.get("terminals", [])
-            if t.get("agent") == AGENT and t.get("state") == "live"]
+    try:
+        entries = json.loads(REGISTRY.read_text()).get("entries", [])
+    except (OSError, ValueError):
+        entries = []
+    cli = [e.get("pid") for e in entries if e.get("surface") == "cli" and _alive(e.get("pid"))]
+    ls = _run_json("hc", "ls", "--json")
+    terms = [_run_json("hc", "get", t["address"], "--json") for t in ls.get("terminals", [])
+             if t.get("agent") == AGENT and t.get("state") == "live"]
+    tty = _ttys(cli + [t.get("pid") for t in terms])  # a terminal's shell pid shares the CLI's tty
+    for t in terms:
+        t["tty"] = tty.get(t.get("pid"))
+    return muse_terms(terms, {tty[p] for p in cli if p in tty})
 
 
 # ---- herdr + hooks ---------------------------------------------------------------------------
@@ -129,13 +161,16 @@ def _title(task_id: str) -> str:
         return task_id
 
 
-def _pane_cmd(task_id: str, pid) -> list:
-    logf = shlex.quote(str(LOG_DIR / f"{task_id}.log"))
+CARD_WATCH = Path.home() / "Tmp/the-muse/data/bin/card-watch"  # read-only view of the worker's session
+
+
+def _pane_cmd(task_id: str, profile, pid) -> list:
+    watch = [str(CARD_WATCH), task_id, profile or "default"]
     if not pid:
-        return ["tail", "-f", str(LOG_DIR / f"{task_id}.log")]
-    # tail until the worker exits, then end so Herdr closes the pane (macOS tail has no --pid).
+        return watch
+    # watch until the worker exits, then end so Herdr closes the pane.
     return ["/bin/sh", "-c",
-            f"tail -n +1 -F {logf} & t=$!; while kill -0 {int(pid)} 2>/dev/null; do sleep 2; done; kill $t"]
+            f"{shlex.join(watch)} & w=$!; while kill -0 {int(pid)} 2>/dev/null; do sleep 2; done; kill $w"]
 
 
 def on_spawned(task_id: str = "", assignee=None, worker_pid=None, **_):
@@ -148,7 +183,7 @@ def on_spawned(task_id: str = "", assignee=None, worker_pid=None, **_):
             return
         was = _herdr("status").get("focused_pane")  # pane.split moves focus to the new pane
         out = _herdr("do", "pane.split", "--direction", "right", "--pane", pane,
-                     "--argv", json.dumps(_pane_cmd(task_id, worker_pid)))
+                     "--argv", json.dumps(_pane_cmd(task_id, assignee, worker_pid)))
         if was:
             _herdr("do", "pane.focus", "--pane", was)
         new, label = out["pane"], f"{assignee}: {_title(task_id)}"
@@ -530,6 +565,15 @@ def _selftest():
     parked = [{"address": "t6m", "labels": {"panechat.chat": "pchat"}}]
     ls["spaces"][0]["tabs"][0]["terminals"].pop()
     assert muse_pane(ls, parked) == "pchat" and muse_pane(ls, muse) is None
+    # finding The Muse: its tty runs a default-profile CLI; no label needed, a second CLI needs one
+    a, b, c = ({"address": x, "tty": y, "labels": {}} for x, y in (("t13z", "ttys014"), ("t103", "ttys020"), ("t9", None)))
+    assert muse_terms([a, b, c], {"ttys014"}) == [a]          # one CLI: found, no label
+    assert muse_terms([a, b, c], set()) == []                  # no CLI open: skip
+    assert muse_terms([a, b], {"ttys014", "ttys020"}) == []    # two CLIs, no label: skip, don't guess
+    b["labels"] = {"muse.role": "muse"}
+    assert muse_terms([a, b], {"ttys014", "ttys020"}) == [b]   # label breaks the tie
+    assert _pane_cmd("t_x", "research", None) == [str(CARD_WATCH), "t_x", "research"]
+    assert f"{CARD_WATCH} t_x default & w=$!" in _pane_cmd("t_x", None, 42)[2] and "kill -0 42" in _pane_cmd("t_x", None, 42)[2]
     # mirror state mapping
     assert slug("Work In Progress") == "work-in-progress" and slug("amd-ml / 2") == "amd-ml-2" and slug("") == "unknown"
     assert task_want(None)[0] == "archived"

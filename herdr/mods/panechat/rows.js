@@ -35,11 +35,14 @@ const textOf = (c) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((b) 
 // Typed or pasted by the person, not harness noise (<command-name>, <system-reminder>, ...).
 const isHuman = (o, text) => !o.isMeta && text.trim() && !/^\s*<[a-z-]+>/.test(text);
 // A message sent with `hc send` from another machine arrives wrapped: <hc from="mac/ppid:1">text</hc>.
-export const unwrap = (text) => text.replace(/^\s*<hc from="[^"]*">([\s\S]*)<\/hc>\s*$/, "$1");
+// A multi-line paste (hc send, panechat) is logged by Claude as \n\n<pasted_content id="aaf5">\ntext\n</pasted_content id="aaf5">\n
+// (seen live, card t_8b3ab9b9): only that whole, matched pair is taken off.
+export const unwrap = (text) => text.replace(/^\s*<hc from="[^"]*">([\s\S]*)<\/hc>\s*$/, "$1")
+  .replace(/^\s*<pasted_content( id="[^"]*")?>\n?([\s\S]*?)\n?<\/pasted_content\1>\s*$/, "$2");
 
 // Shared by every harness: a tool call becomes a card; consecutive calls share one card row.
 function pushCall(state, ts, id, name, input = {}, extra = {}) {
-  const call = { id, name, summary: summary(name, input), input, done: false, error: false, exit: null, diff: null, output: "", ...extra };
+  const call = { id, name, ts, summary: summary(name, input), input, done: false, error: false, exit: null, diff: null, output: "", ...extra };
   state.calls.set(id, call);
   const last = state.rows[state.rows.length - 1];
   if (last?.k === "tools") last.calls.push(call);
@@ -241,12 +244,29 @@ export function applyCodex(state, o) {
 const HERMES_HANDOFF = /^\[(CONTEXT COMPACTION — REFERENCE ONLY\]|CONTEXT SUMMARY\]:|PRIOR CONTEXT — for reference only; not a new message\])/;
 const HERMES_REPLAY = /^(\[STILL IN PROGRESS — this is the active request, restated after the compaction boundary|Continue from the compressed conversation context above\. This marker exists because)/;
 
+// Text Hermes appends to the stored user message: hermes-agent turn_context.py compose_user_api_content does
+// `content + "\n\n" + injection` (memory block, then each pre_llm_call plugin context), and a multimodal turn adds
+// it as a later text part. So every injected block starts on its own line after what was typed; the bubble keeps
+// what comes before the first one. Exact heads, each from its source (never guessed wording):
+//   <memory-context>\n[System note: …   hermes-agent agent/memory_context.py build_memory_context_block
+//   [Herm settings changed]             ~/.hermes/plugins/herm turn_context
+//   [Herm rendering context v1]         Herm.app (closed by "[/Herm rendering context]")
+//   PONYTAIL MODE ACTIVE — level:       ~/.hermes/plugins/ponytail _pre_llm_call
+//   [Conduit: / [Conduit] / [Conduit draws boards   ~/.hermes/plugins/conduit_push turn notes
+// A head must open a line after other text: a message that starts with one, or a mention mid-line, is kept.
+const HERMES_INJECTED = /\n(?:<memory-context>\n\[System note: |\[Herm settings changed\] |\[Herm rendering context v1\]\n|PONYTAIL MODE ACTIVE — level: |\[Conduit: |\[Conduit\] |\[Conduit draws boards)/;
+export function stripInjected(text) {
+  const m = HERMES_INJECTED.exec(text ?? "");
+  return m ? text.slice(0, m.index).trimEnd() : text;
+}
+
 export function applyHermes(state, r) {
   const ts = r.timestamp ? Math.round(r.timestamp * 1000) : null;
   if ((r.role === "user" || r.role === "assistant") && HERMES_HANDOFF.test(r.content ?? "")) return compacted(state, `h${r.id}`, ts);
   if (r.role === "user" && HERMES_REPLAY.test(r.content ?? "")) return;
   if (r.role === "user") {
-    if (r.content?.trim()) state.rows.push({ k: "user", id: `h${r.id}`, ts, text: r.content });
+    const text = stripInjected(r.content ?? "");
+    if (text.trim()) state.rows.push({ k: "user", id: `h${r.id}`, ts, text });
   } else if (r.role === "assistant") {
     if (r.reasoning?.trim()) state.rows.push({ k: "thinking", id: `h${r.id}-t`, ts, text: r.reasoning });
     if (r.content?.trim()) state.rows.push({ k: "assistant", id: `h${r.id}`, ts, text: r.content });
@@ -278,6 +298,55 @@ export function applyHermes(state, r) {
 export function feedHermes(state, rows) {
   for (const r of rows) applyHermes(state, r);
   return state;
+}
+
+// ---- Folded tool steps (Tern look). A turn = a user row and what follows it up to the next user row. Rows -> what
+// to draw: a finished turn's thinking, tool cards and every reply but its last fold into one k "fold" row ("Worked
+// for Ns", at the first folded row's place, folded rows kept in `rows` for opening). The turn still running (the
+// last one, while `running`) folds thinking and tools only and shows its newest call under the line. Answers,
+// compaction dividers and notes never fold. secs: from the turn's first row ts to its last (or `now` while running).
+const FOLDS = new Set(["thinking", "tools", "assistant"]);
+export const took = (ms) => { if (ms === null || !Number.isFinite(ms)) return ""; const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };
+
+export function fold(rows, now, running) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i <= rows.length; i++) {
+    if (i < rows.length && !(rows[i].k === "user" && i > start)) continue;
+    const turn = rows.slice(start, i), live = running && i === rows.length;
+    start = i;
+    const lastReply = turn.findLastIndex((r) => r.k === "assistant");
+    const folds = (r, j) => FOLDS.has(r.k) && (live ? r.k !== "assistant" : j !== lastReply);
+    const ts = turn.map((r) => r.ts).filter((x) => typeof x === "number"), first = turn.findIndex(folds);
+    const f = { k: "fold", id: `fold-${turn[0]?.id ?? "start"}`, running: live, rows: turn.filter(folds),
+      ms: ts.length ? (live ? now : Math.max(...ts)) - Math.min(...ts) : null }; // no timestamps: no time shown
+    if (!f.rows.length && !live) { out.push(...turn); continue; }
+    const at = first < 0 ? (turn[0]?.k === "user" ? 1 : 0) : first; // a running turn with nothing yet: under the prompt
+    turn.forEach((r, j) => { if (j === at) out.push(f); if (!folds(r, j)) out.push(r); });
+    if (at >= turn.length) out.push(f);
+    const call = live && f.rows.filter((r) => r.k === "tools").at(-1)?.calls.at(-1);
+    if (call) out.push({ k: "tools", id: `now-${call.id}`, ts: now, calls: [call] }); // only the current tool
+  }
+  return out;
+}
+
+// The status row over the reply box while a turn runs (folded rows from fold()): the newest tool call, its elapsed
+// time while it still runs (only when its start is logged), and the turn time. null when no turn runs.
+export function status(rows, now) {
+  const f = rows.find((r) => r.k === "fold" && r.running);
+  if (!f) return null;
+  const call = f.rows.filter((r) => r.k === "tools").at(-1)?.calls.at(-1) ?? null;
+  return { tool: call ? [call.name, call.summary].filter(Boolean).join(" ") : null,
+    toolMs: call && !call.done && typeof call.ts === "number" ? now - call.ts : null, turnMs: f.ms };
+}
+
+// Sent bubbles go where they were sent (by ts), not after everything: a Hermes prompt reaches state.db only when its
+// turn ends, so the turn's logged tool rows would otherwise sit before it and fold into the previous turn.
+// ponytail: compares this Mac's send time with the log's; a remote host's clock skew can misplace it by that skew.
+export function withSent(rows, sent) {
+  const out = [...rows];
+  for (const p of sent) { const i = out.findIndex((r) => !r.pending && typeof r.ts === "number" && r.ts >= p.ts); i < 0 ? out.push(p) : out.splice(i, 0, p); }
+  return out;
 }
 
 // ---- Optimistic user rows: the sent text shows at once (dimmed) until the agent's log has it.

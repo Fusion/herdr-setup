@@ -240,3 +240,10 @@ export function modelFromLog(chunk) {
   }
   return m;
 }
+
+// Footer key hints for the reply box: panechat's own keys, and the key Stop really sends when it isn't Esc
+// (Hermes: ctrl+c). Esc stops only while the agent works and the box is empty, so it shows only then.
+export function keyHints(harness, working) {
+  const c = CANCEL[harness]?.[0];
+  return [["⇧⏎", "newline"], ["↑", "edit last"], ...(working && c ? [["esc", c === "esc" ? "stop" : `stop (${c})`]] : [])];
+}

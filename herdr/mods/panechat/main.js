@@ -22,8 +22,9 @@ import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERME
   slashQuery, argQuery, matchCommands, matchModels, screenNote, modelArgs, modelOnScreen, withFiles,
   cancelArgs, lastPrompt, resendPlan, pickerRows, completion, modelFromLog,
   MODE_KEY, modeOnScreen, shortCwd, rewindSelected, samePrompt, rewindChoice } from "./keys.js";
-import { newUsage, addClaude, addCodex, usageView, money, tokens } from "./usage.js";
-import { apply, nextPrompt } from "./rows.js";
+import { newUsage, addClaude, addCodex, usageView, money, tokens, meters, grouped } from "./usage.js";
+import { apply, nextPrompt, fold, took, withSent, status } from "./rows.js";
+import { keyHints } from "./keys.js";
 import { FixDialog, banner, bannerInit } from "./fixui.js"; // "Fix sidebar for Chat view": opened with no `for`
 
 // Look B: the chip row under the box. Model (card 5), mode (read off a fresh screen; a click presses the harness's
@@ -40,7 +41,8 @@ import { FixDialog, banner, bannerInit } from "./fixui.js"; // "Fix sidebar for 
 // Stop: the header's Stop button or Esc in the empty box sends the harness's cancel key (keys.js CANCEL), only
 // while hc says working. ↑ in the empty box loads the last prompt; Enter on it cancels that same turn first if
 // it still runs (resendPlan), waits until hc says it isn't working, then sends.
-// Scripts: `panechat.stop` / `panechat.stop-<addr>` (the header button), `panechat.up` (as if ↑ was pressed).
+// Scripts: `panechat.stop` / `panechat.stop-<addr>` (the header button), `panechat.up` (as if ↑ was pressed),
+// `panechat.fold-<n>` (open/close the n-th "Worked for" line, scoped by script.json {for}).
 const EMPTY_CTX = "PanechatEmpty", ACT = { esc: "panechat_esc", up: "panechat_up" };
 const pause = (s) => exec("sleep", [String(s)]);
 
@@ -148,6 +150,10 @@ export default class PaneChat extends View {
         else if (verb === "model") await this.switchModel(this.cmds?.models?.[Number(arg) - 1]);
         else if (c === "mode") await this.cycleMode();
         else if (verb === "fix") {} // the fix dialog's (fixui.js)
+        else if (verb === "fold") { // Worked line n from the top (from 1), as if clicked; script.json {for} scopes it
+          const s = JSON.parse(await readTextFile(SCRIPT)), f = fold(this.state.rows, Date.now(), this.working).filter((r) => r.k === "fold" && !r.running)[Number(arg) - 1];
+          if ((!s.for || s.for === props()?.for) && f) { this.opened ??= new Set(); this.opened.has(f.id) ? this.opened.delete(f.id) : this.opened.add(f.id); }
+        }
         else if (verb === "fork") await this.fork(this.state.rows.filter((r) => r.k === "assistant")[Number(arg) - 1]);
         else this.note = `unknown panechat command "${c}"`;
         cx.notify();
@@ -157,7 +163,9 @@ export default class PaneChat extends View {
       const n = this.sentRows.length; // drop optimistic rows the log now has, or that timed out
       if (n && (this.sentRows = settle(this.state.rows, this.sentRows, Date.now(), this.working)).length !== n) cx.notify();
       if (this.queue.length && !this.sending) cx.spawn(async (cx) => { await this.flush(); cx.notify(); });
-      if (window()?.visible === false || this.busy) return;
+      if (window()?.visible === false) return;
+      if (this.working) cx.notify(); // the "Working for Ns" line counts up
+      if (this.busy) return;
       const addr = props()?.for ?? "";
       if (addr.includes("/") && Date.now() - this.last < REMOTE_POLL) return;
       cx.spawn(async (cx) => { const n = this.cursor; if (await this.tick()) { if (!this.stick && this.cursor !== n) this.unseen = true; cx.notify(); } });
@@ -175,6 +183,7 @@ export default class PaneChat extends View {
     this.agent = { harness, pid: t.foreground.pid }; // what a reply must still find there
     this.working = t.status?.state === "working"; // Esc stops only then
     this.cwd = shortCwd(t.cwd, addr.includes("/") ? null : home());
+    this.title = t.title ?? null; // the terminal title (Claude's session title); Hermes' comes from its sessions row
     await this.prompt(addr, harness, t.status);
     this.src ??= await readTextFile(`${appHome()}/mods/panechat/feed.py`);
     const on = addr.includes("/") ? addr.split("/")[0] : null;
@@ -316,7 +325,7 @@ export default class PaneChat extends View {
       if (r.code === 0) { this.sent = text; if (files) this.files = []; } // what ↑ loads; chips go once sent
       const o = r.code === 0 && optimistic(this.state.rows, text, Date.now()); // the bubble shows now, not when logged
       if (o) { this.sentRows.push(o); this.stick = true; }
-      this.note = r.code === 0 ? `sent to ${addr}${files ? ` with ${files} file${files > 1 ? "s" : ""}` : ""}` : `not sent: ${(r.stderr || r.stdout).trim()}`;
+      this.note = r.code === 0 ? null : `not sent: ${(r.stderr || r.stdout).trim()}`; // Tern look: the bubble is the receipt
     } catch (e) { this.note = String(e.message ?? e); }
   }
 
@@ -628,7 +637,7 @@ export default class PaneChat extends View {
     if (r.k === "user")
       return h_flex().justify_end().child(div().max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
         .when(Boolean(r.pending), (el) => el.opacity(0.55)) // sent, not in the agent's log yet
-        .child(r.text)); // plain text sizes to its content (a TextView fills the width); look B
+        .child(TextView.markdown(`u-${r.id}`, r.text).selectable(true))); // markdown like replies; the bubble is max 70%
     if (r.k === "answer") // the user's pick on an agent's question (rows.js answered): dim question, bold answer
       return h_flex().justify_end().child(v_flex().gap(2).max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
         .children(r.pairs.flatMap((p, i) => [div().when(i > 0, (el) => el.mt(4)).text_size(11.5).text_color(t.dim).child(p.q),
@@ -637,11 +646,25 @@ export default class PaneChat extends View {
       return h_flex().gap(8).items_center().text_size(10.5).text_color(t.dim)
         .child(div().flex_1().h(1).bg(t.border)).child(div().flex_none().child(r.text)).child(div().flex_1().h(1).bg(t.border));
     if (r.k === "assistant")
-      return v_flex().gap(6).items_start().child(div().w_full().text_color(t.foreground).child(TextView.markdown(`a-${r.id}`, r.text).selectable(true)))
-        .when(nextPrompt(this.state.rows, this.state.rows.indexOf(r)) !== undefined, (el) => el.child(this.forkButton(t, r)));
+      return v_flex().id(`pc-reply-${r.id}`).gap(6).items_start().child(div().w_full().text_color(t.foreground).child(TextView.markdown(`a-${r.id}`, r.text).selectable(true)))
+        .on_hover((on, cx) => { const was = this.hovered; this.hovered = on ? r.id : was === r.id ? null : was; if (was !== this.hovered) cx.notify(); })
+        .when(this.hovered === r.id && nextPrompt(this.state.rows, this.state.rows.indexOf(r)) !== undefined, (el) => el.child(this.forkButton(t, r)));
+    if (r.k === "fold") return this.folded(t, r);
     if (r.k === "thinking") return this.thinking(t, r);
     if (r.k === "tools") return v_flex().gap(4).children(r.calls.map((c) => this.call(t, c)));
     return div().text_size(11).text_color(t.dim).child(r.text);
+  }
+
+  // Tern look: a turn's thinking and tool cards as one line, "Working for Ns" while it runs, "Worked for Ns ›" after
+  // (rows.js fold). A finished one opens and closes on click; open, it lists the folded rows under the line.
+  folded(t, f) {
+    const open = !f.running && this.opened?.has(f.id), time = took(f.ms);
+    const line = h_flex().id(`pc-${f.id}`).gap(6).items_center().pb(6).border_b(1).border_color(t.border).text_size(12.5).text_color(t.dim)
+      .child(div().child(`${f.running ? "Working" : "Worked"}${time ? ` for ${time}` : ""}`))
+      .when(f.running, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)))
+      .when(!f.running, (el) => el.child(div().child(open ? "⌄" : "›")).cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.opened ??= new Set(); this.opened.has(f.id) ? this.opened.delete(f.id) : this.opened.add(f.id); cx.notify(); }));
+    return v_flex().gap(10).child(line).when(open, (el) => el.children(f.rows.map((r) => this.row(t, r))));
   }
 
   // Thinking: dim italics; longer than THINK_LINES lines (or ~400 chars) starts collapsed, a click opens it.
@@ -659,7 +682,7 @@ export default class PaneChat extends View {
   render(cx) {
     const t = theme();
     if (this.fix) return this.fix.render(t, (...a) => this.button(...a));
-    const rows = this.state.rows.concat(this.sentRows), fixBanner = banner(this, t, (...a) => this.button(...a));
+    const rows = fold(withSent(this.state.rows, this.sentRows), Date.now(), this.working), st = status(rows, Date.now()), fixBanner = banner(this, t, (...a) => this.button(...a));
     return v_flex().id("panechat-root").size_full().bg(t.background).text_size(13)
       .on_drop((e, cx) => { this.drop(e.paths); cx.notify(); })
       .when(Boolean(fixBanner), (el) => el.child(fixBanner))
@@ -693,12 +716,14 @@ export default class PaneChat extends View {
             .child(div().id(`pc-unattach-${i}`).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.blocked)).child("×")
               .on_click((_e, cx) => { this.files.splice(i, 1); cx.notify(); }))))
           .when(Boolean(this.pasteOff), (el) => el.child(this.button(t, "pc-paste-off", "image paste off", t.dim, true, this.pasteOff, null)))))
-        .when(Boolean(this.usageNow().ctx), (el) => { const g = this.usageNow().ctx; // the context gauge: a thin bar over the box
-          return el.child(v_flex().gap(2).px(14).child(h_flex().text_size(10.5).text_color(t.dim)
-            .child(div().flex_1().child(`${g.pct}% context`)).child(div().child(tokens(g.window))))
-            .child(div().w_full().h(2).rounded(1).bg(t.border).child(div().h(2).rounded(1).w(`${Math.min(100, g.pct)}%`)
-              .bg(g.pct >= 80 ? t.blocked : t.accent ?? t.working)))); })
-        .child(div().id("pc-box").w_full().px(14).py(10).rounded(14).bg(t.raised).border(1).border_color(t.border).shadow_lg()
+        .when(Boolean(st), (el) => el.child(h_flex().id("pc-status").gap(8).px(14).items_center().text_size(11.5).text_color(t.dim) // Tern: over the box while working
+          .child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900))
+          .child(div().flex_shrink(1).max_w(360).truncate().child(st.tool ?? "Thinking…"))
+          .when(st.toolMs !== null, (el) => el.child(div().flex_none().pl(8).border_l(1).border_color(t.border).text_color(t.foreground).child(took(st.toolMs))))
+          .when(st.turnMs !== null, (el) => el.child(div().flex_none().pl(8).border_l(1).border_color(t.border).child(`turn ${took(st.turnMs)}`)))))
+        .when(Boolean(this.note), (el) => el.child(div().px(14).text_size(11) // "not sent" and other notes stay visible
+          .text_color(/^not sent|not sent;|nothing sent|failed/i.test(this.note) ? t.blocked : this.queue.length ? t.working : t.dim).child(this.note)))
+        .child(v_flex().id("pc-box").w_full().gap(8).px(14).pt(10).pb(8).rounded(14).bg(t.raised).border(1).border_color(t.border).shadow_lg()
           .when((this.empty = !this.reply.value()), (el) => el.key_context(EMPTY_CTX)) // Esc and ↑ are ours only while empty
           .when(Boolean(this.pick), (el) => el.key_context(SLASH_CTX)) // ↑↓ Tab Esc drive the picker while it shows
           .on_action(SLASH.up, (_e, cx) => { this.sel = (this.sel + this.pick.rows.length - 1) % this.pick.rows.length; cx.notify(); })
@@ -707,18 +732,36 @@ export default class PaneChat extends View {
           .on_action(SLASH.esc, (_e, cx) => { this.pickOff = this.reply.value(); this.pick = null; cx.notify(); })
           .on_action(ACT.esc, (_e, cx) => { if (this.working) cx.spawn(async (cx) => { await this.stop(); cx.notify(); }); else cx.propagate(); })
           .on_action(ACT.up, (_e, cx) => cx.spawn(async (cx) => { await this.up(); cx.notify(); }))
-          .child(Textarea.new(this.reply).w_full().border_0().bg(t.raised)))
-        .child(h_flex().id("pc-chips").gap(8).px(4).items_center() // the chip row under the box; card B adds chips here
-          .child(this.button(t, "pc-model", `${this.screenModel ?? this.logModel ?? "model ?"} ▾`, t.dim, !this.cmds?.models?.length,
-            this.cmds?.models?.length ? "Switch this session's model (sends the harness's own /model <name>)" : "No model list read for this agent yet",
-            () => { this.models = !this.models; }))
-          .when(Boolean(this.mode), (el) => el.child(this.chip(t, "pc-mode", this.mode,
-            MODE_KEY[this.agent?.harness] ? `Permission mode, read off ${props()?.for}'s screen. Click: ${MODE_KEY[this.agent.harness]} (the agent's own key)` : "Permission mode (this agent has no key to change it)",
-            MODE_KEY[this.agent?.harness] ? () => this.cycleMode() : null)))
-          .when(Boolean(this.cwd), (el) => el.child(div().flex_none().max_w(260).truncate().text_size(11.5).text_color(t.dim).child(`⌂ ${this.cwd}`)))
-          .when(Boolean(this.note), (el) => el.child(div().flex_1().truncate().text_size(11).text_color(this.queue.length ? t.working : t.dim).child(this.note)))
-          .when(!this.note, (el) => el.child(div().flex_1()))
-          .when(this.usageNow().cost !== null, (el) => el.child(this.chip(t, "pc-cost", money(this.usageNow().cost),
-            this.agent?.harness === "hermes" ? "Hermes' own cost estimate for this session" : "List-price cost of this session's calls, from the log (usage.js PRICES)", null))))));
+          .child(Textarea.new(this.reply).w_full().border_0().bg(t.raised))
+          .child(h_flex().id("pc-chips").gap(8).items_center() // chips inside the box: model, mode, folder; round stop at the right
+            .child(this.button(t, "pc-model", `${this.screenModel ?? this.logModel ?? "model ?"} ▾`, t.dim, !this.cmds?.models?.length,
+              this.cmds?.models?.length ? "Switch this session's model (sends the harness's own /model <name>)" : "No model list read for this agent yet",
+              () => { this.models = !this.models; }))
+            .when(Boolean(this.mode), (el) => el.child(this.chip(t, "pc-mode", this.mode,
+              MODE_KEY[this.agent?.harness] ? `Mode, read off ${props()?.for}'s screen. Click: ${MODE_KEY[this.agent.harness]} (the agent's own key)` : "Mode (this agent has no key to change it)",
+              MODE_KEY[this.agent?.harness] ? () => this.cycleMode() : null)))
+            .when(Boolean(this.cwd), (el) => el.child(div().flex_none().max_w(260).truncate().text_size(11.5).text_color(t.dim).child(`⌂ ${this.cwd}`)))
+            .child(div().flex_1())
+            .when(Boolean(this.working), (el) => el.child(div().id("pc-stop-round").flex_none().size(26).rounded_full().bg(t.foreground)
+              .flex().items_center().justify_center().cursor_pointer().hover((s) => s.opacity(0.8)).tooltip(`Stop ${this.agentName()} (same as the header's Stop)`)
+              .child(div().size(9).rounded(2).bg(t.raised))
+              .on_click((_e, cx) => cx.spawn(async (cx) => { await this.stop(); cx.notify(); }))))))
+        .child(this.footer(t))));
+  }
+
+  // Tern footer under the box: the agent, the session title, then only metrics the log backs (usage.js meters, the
+  // context gauge, the cost), then panechat's key hints. No tokens/s: no harness logs call timing.
+  footer(t) {
+    const h = this.agent?.harness, u = this.usageNow(), m = meters(h, this.usage, this.hermesUsage);
+    const title = h === "hermes" ? this.hermesUsage?.title : this.title, mono = settings().font_family;
+    const bits = [m.tokens !== null && `${grouped(m.tokens)} tokens`, u.ctx && `${u.ctx.pct}% context`,
+      m.cache !== null && `${m.cache}% cache`, u.cost !== null && money(u.cost)].filter(Boolean);
+    return h_flex().id("pc-footer").gap(14).px(14).items_center().text_size(11).font_family(mono).text_color(t.dim)
+      .child(div().flex_none().text_color(t.accent ?? t.foreground).child(h ?? "?"))
+      .when(Boolean(title), (el) => el.child(div().flex_shrink(1).max_w(240).truncate().child(title)))
+      .child(div().flex_1())
+      .children(bits.map((b) => div().flex_none().child(b)))
+      .children(keyHints(h, this.working).map(([k, what]) => div().flex_none()
+        .text_color(what.startsWith("stop") ? t.blocked : t.dim).child(`${k} ${what}`)));
   }
 }

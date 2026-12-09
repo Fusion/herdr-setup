@@ -1,0 +1,18 @@
+#!/bin/sh
+# Live view of what a kanban card's worker is doing: card-watch <task_id> [profile]
+# Reads the worker's session from its kanban log, then polls that profile's state.db (read-only).
+# ponytail: 3 s poll of the last 15 rows; a real tail needs a Hermes event stream.
+t=${1:?usage: card-watch <task_id> [profile]}; p=${2:-developer}
+# herdr-panes starts this as the worker spawns, before it logs its session: wait for it.
+echo "waiting for $t's session..."
+until sid=$(sed -n 's/^Session: //p' "$HOME/.hermes/kanban/logs/$t.log" 2>/dev/null | tail -1); [ -n "$sid" ]; do sleep 1; done
+db="file:$HOME/.hermes/profiles/$p/state.db?mode=ro"
+[ "$p" = default ] && db="file:$HOME/.hermes/state.db?mode=ro"
+while :; do
+  clear 2>/dev/null; echo "$t  ($sid)   Ctrl+C to stop"; echo
+  sqlite3 -separator '  ' "$db" "select * from (select id, time(timestamp,'unixepoch','localtime'),
+    case role when 'tool' then '  <- '||tool_name when 'assistant' then 'AI' else role end,
+    replace(substr(coalesce(nullif(content,''), json_extract(tool_calls,'\$[0].function.name')||' '||json_extract(tool_calls,'\$[0].function.arguments')),1,160),char(10),' ')
+    from messages where session_id='$sid' order by id desc limit 15) order by id;" | cut -d' ' -f3-
+  sleep 3
+done

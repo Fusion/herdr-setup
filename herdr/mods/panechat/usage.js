@@ -94,5 +94,23 @@ export function usageView(harness, s, { cut = false, hermes = null } = {}) {
   return { cost: harness === "codex" ? codexCost(s) : cut ? null : claudeCost(s), ctx: gauge(s.input, s.window) };
 }
 
+// The footer's token and cache figures, summed over the session from the same usage fields. tokens = input side
+// (fresh + cache reads + cache writes) + output; cache = cache reads / input side. null when the log has no counts.
+// No tokens/s: none of the three logs records how long a call took (only line timestamps), so it is never shown.
+export function meters(harness, s, hermes = null) {
+  let inp = 0, read = 0, out = 0;
+  if (harness === "hermes") {
+    if (!hermes) return { tokens: null, cache: null };
+    read = hermes.cache_read_tokens ?? 0; out = hermes.output_tokens ?? 0;
+    inp = (hermes.input_tokens ?? 0) + read + (hermes.cache_write_tokens ?? 0);
+  } else if (harness === "codex") {
+    const t = s.total; // Codex input_tokens already includes the cached part
+    if (!t) return { tokens: null, cache: null };
+    inp = t.input_tokens ?? 0; read = t.cached_input_tokens ?? 0; out = t.output_tokens ?? 0;
+  } else for (const { usage: u } of s.calls.values()) { inp += inputSide(u); read += u.cache_read_input_tokens ?? 0; out += u.output_tokens ?? 0; }
+  return { tokens: inp + out || null, cache: inp ? Math.round((100 * read) / inp) : null };
+}
+
 export const money = (usd) => (usd >= 100 ? `$${usd.toFixed(0)}` : `$${usd.toFixed(2)}`);
 export const tokens = (n) => (n >= 1e6 ? `${+(n / 1e6).toFixed(2)}M` : `${Math.round(n / 1000)}K`);
+export const grouped = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); // the mod runtime's toLocaleString doesn't group

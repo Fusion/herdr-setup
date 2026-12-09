@@ -99,12 +99,12 @@ def hermes(pid, cursor):
             cols = ["id", "role", "content", "tool_calls", "tool_call_id", "tool_name", "timestamp", "reasoning"]
             rows = [dict(zip(cols, r)) for r in con.execute(q, (sid, cursor))]
             # look B: Hermes' own token counts and cost estimate for the session (cost/context chips)
-            u = con.execute("SELECT model, estimated_cost_usd, cost_status, model_config FROM sessions WHERE id = ?", (sid,)).fetchone()
+            u = con.execute("SELECT model, estimated_cost_usd, cost_status, model_config, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, title FROM sessions WHERE id = ?", (sid,)).fetchone()
         finally:
             con.close()
         if not cursor:
             rows = rows[-LAST:]
-        usage = dict(zip(["model", "estimated_cost_usd", "cost_status", "model_config"], u))
+        usage = dict(zip(["model", "estimated_cost_usd", "cost_status", "model_config", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "title"], u))
         return {"path": "%s#%s" % (db, sid), "cursor": rows[-1]["id"] if rows else cursor, "rows": rows, "usage": usage}
     raise Waiting("Hermes saves its session on the first message")
 

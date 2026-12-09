@@ -65,6 +65,8 @@ if command -v hermes >/dev/null && [ -d "$HOME/.hermes" ]; then
   mkdir -p "$HOME/.hermes/plugins" "$HOME/.hermes/skills/autonomous-ai-agents"
   cp -R "$KIT/hermes/plugins/herdr-core-status" "$KIT/hermes/plugins/herdr-panes" "$HOME/.hermes/plugins/"
   cp -R "$KIT/hermes/skills/herdr-terminals" "$HOME/.hermes/skills/autonomous-ai-agents/"
+  # herdr-panes runs card-watch in each worker pane (a read-only view of the worker's session).
+  mkdir -p "$HOME/Tmp/the-muse/data/bin" && install -m 755 "$KIT/hermes/bin/card-watch" "$HOME/Tmp/the-muse/data/bin/"
   for p in herdr-core-status herdr-panes; do
     hermes plugins disable $p >/dev/null 2>&1 || true
     hermes plugins enable $p
