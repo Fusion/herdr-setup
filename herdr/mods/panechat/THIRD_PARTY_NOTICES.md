@@ -9,3 +9,7 @@ The built-in command tables in `cmds.py` (the name, description, argument hint a
 ## Herdr `pane` mod
 
 `../panechat-header/main.js` is a `mod.clone` of Herdr's shipped `pane` header (version 0.1.18, recorded in its `mod.json` as `cloned_from`). The Native | Chat toggle was added to it.
+
+## Lucide icon
+
+`fork.svg` is the Lucide `git-branch` icon, copied from `../better-sidebar/icons/git-branch.svg`. Licence: ISC, "Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022."

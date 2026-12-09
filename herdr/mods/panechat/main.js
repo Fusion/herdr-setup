@@ -29,7 +29,7 @@ import { FixDialog, banner, bannerInit } from "./fixui.js"; // "Fix sidebar for 
 
 // Look B: the chip row under the box. Model (card 5), mode (read off a fresh screen; a click presses the harness's
 // own MODE_KEY after the target guard), folder (hc get cwd), context gauge and cost (usage.js, from the log; a chip
-// shows only what was computed). Fork from here (Claude only): Esc Esc opens Claude's rewind picker, ↑ until the
+// shows only what was computed). Fork from here (Claude only; fork.svg under a turn's last reply, always shown): Esc Esc opens Claude's rewind picker, ↑ until the
 // prompt after that reply is selected (each step re-read off the screen), Enter, then Enter on "Restore conversation".
 // Scripts: `panechat.mode` (the mode chip), `panechat.fork-<n>` (Fork on the n-th reply from the top, from 1).
 
@@ -548,10 +548,11 @@ export default class PaneChat extends View {
     const off = h !== "claude" ? `${this.agentName()} has no rewind to fork with; fork in the terminal`
       : !next ? "This is the latest reply: nothing to fork yet" : this.forking ? "A fork is running" : null;
     const n = this.state.rows.filter((x) => x.k === "assistant").indexOf(r) + 1;
-    return div().id(`pc-fork-${n}`).flex_none().px(12).py(4).rounded(14).text_size(12).border(1).border_color(t.border)
-      .text_color(off ? t.dim : t.accent ?? t.foreground).tooltip(off ?? `Rewind Claude to just before "${next.text.split("\n")[0].slice(0, 60)}" (Esc Esc)`)
-      .child("Fork from here")
-      .when(!off, (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
+    // A 12 px icon in a fixed 16 px row, always shown: hover changes only its colour, so the reply never moves.
+    return div().id(`pc-fork-${n}`).flex_none().h(16).flex().items_center().text_color(t.dim).when(Boolean(off), (el) => el.opacity(0.4))
+      .tooltip(off ?? `Fork from here: rewind Claude to just before "${next.text.split("\n")[0].slice(0, 60)}" (Esc Esc)`)
+      .child(svg("mods/panechat/fork.svg").size(12))
+      .when(!off, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => cx.spawn(async (cx) => { await this.fork(r); cx.notify(); })));
   }
 
@@ -647,8 +648,7 @@ export default class PaneChat extends View {
         .child(div().flex_1().h(1).bg(t.border)).child(div().flex_none().child(r.text)).child(div().flex_1().h(1).bg(t.border));
     if (r.k === "assistant")
       return v_flex().id(`pc-reply-${r.id}`).gap(6).items_start().child(div().w_full().text_color(t.foreground).child(TextView.markdown(`a-${r.id}`, r.text).selectable(true)))
-        .on_hover((on, cx) => { const was = this.hovered; this.hovered = on ? r.id : was === r.id ? null : was; if (was !== this.hovered) cx.notify(); })
-        .when(this.hovered === r.id && nextPrompt(this.state.rows, this.state.rows.indexOf(r)) !== undefined, (el) => el.child(this.forkButton(t, r)));
+        .when(nextPrompt(this.state.rows, this.state.rows.indexOf(r)) !== undefined, (el) => el.child(this.forkButton(t, r))); // last reply of a turn
     if (r.k === "fold") return this.folded(t, r);
     if (r.k === "thinking") return this.thinking(t, r);
     if (r.k === "tools") return v_flex().gap(4).children(r.calls.map((c) => this.call(t, c)));
