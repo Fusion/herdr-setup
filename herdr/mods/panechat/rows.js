@@ -37,8 +37,9 @@ const isHuman = (o, text) => !o.isMeta && text.trim() && !/^\s*<[a-z-]+>/.test(t
 // A message sent with `hc send` from another machine arrives wrapped: <hc from="mac/ppid:1">text</hc>.
 // A multi-line paste (hc send, panechat) is logged by Claude as \n\n<pasted_content id="aaf5">\ntext\n</pasted_content id="aaf5">\n
 // (seen live, card t_8b3ab9b9): only that whole, matched pair is taken off.
-export const unwrap = (text) => text.replace(/^\s*<hc from="[^"]*">([\s\S]*)<\/hc>\s*$/, "$1")
-  .replace(/^\s*<pasted_content( id="[^"]*")?>\n?([\s\S]*?)\n?<\/pasted_content\1>\s*$/, "$2");
+// A multi-line hc send nests them, paste outside (seen live): take the paste off first.
+export const unwrap = (text) => text.replace(/^\s*<pasted_content( id="[^"]*")?>\n?([\s\S]*?)\n?<\/pasted_content\1>\s*$/, "$2")
+  .replace(/^\s*<hc from="[^"]*">([\s\S]*)<\/hc>\s*$/, "$1");
 
 // Shared by every harness: a tool call becomes a card; consecutive calls share one card row.
 function pushCall(state, ts, id, name, input = {}, extra = {}) {
