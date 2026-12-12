@@ -12,3 +12,4 @@ back-and-forward  https://github.com/stefanoginella/herdr-powertools.git  7fd433
 spaces-sidebar  https://github.com/stefanoginella/herdr-powertools.git  7fd433c3b2514e5e7c6a2642b7190592fe3da21a  packages/spaces-sidebar/mods/spaces-sidebar  spaces-sidebar.patch  -
 prs             https://github.com/PostHog/herdr.git  55a57286709f6372d4612c9ff51add20ce8e5c9c  pull-requests/mods/prs  prs.patch  -
 better-sidebar  https://github.com/munza/herdr-mods.git  35425e69d48523e8d90cfb7611524b0af8827e24  better-sidebar/mods/better-sidebar  better-sidebar.patch  -
+agents-pro      https://github.com/yitong-expj/herdr-agents-pro.git  916412401d89b8617b918913b822ff762b4658df  mods/agents-pro  agents-pro.patch  -

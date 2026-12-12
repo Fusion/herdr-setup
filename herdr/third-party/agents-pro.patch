@@ -1,0 +1,98 @@
+# what: Agents Pro lists agents in Chat view (count, empty state and order too); clicking one focuses its chat
+# upstream: https://github.com/yitong-expj/herdr-agents-pro.git 916412401d89b8617b918913b822ff762b4658df mods/agents-pro
+--- a/agents.js
++++ b/agents.js
+@@ -23,15 +23,42 @@
+ 
+ // Brand tile colors by agent app / program key. The glyph is always Herdr's own program icon, so every
+ // agent Herdr knows shows its icon; this table only adds the colored tile. Colors come from the icon's own
+-// fill where it has one. Brands that sign in black or white (goose, grok, hermes, oh-my-pi) have no hue
+-// to borrow and stay on the neutral tile, like any agent missing here.
++// fill where it has one. Brands that sign in black or white (goose, grok, oh-my-pi) have no hue
++// to borrow and stay on the neutral tile, like any agent missing here. Hermes's icon is black and white,
++// but its CLI is gold: #FFBF00 is ui_accent of Hermes's "default" skin (hermes_cli/skin_engine.py).
+ const BRANDS = {
+   "claude-code": "#D97757", claude: "#D97757", codex: "#10A37F",
+   cursor: "#EDE3D0", "cursor-agent": "#EDE3D0", copilot: "#B0A38A", "copilot-cli": "#B0A38A",
+   cline: "#9F7CED", opencode: "#A8C09A", pi: "#D9A75F", qoder: "#7DA2FF", antigravity: "#78B7FF",
+   amp: "#F34E3F", crush: "#FF388B", "dsh-tui": "#4D6BFE", gemini: "#8E75B2",
+-  kimi: "#1783FF", kiro: "#9046FF", pig: "#64BE9E",
++  kimi: "#1783FF", kiro: "#9046FF", pig: "#64BE9E", hermes: "#FFBF00",
+ };
++// panechat (Chris's patch): a terminal flipped to Chat is parked, so it has no pane and agents() drops it.
++// panechat labels it panechat.chat=<chat pane> in herdr-core: list it again, in the slot of that chat pane.
++// A click focuses the chat pane; pinning labels the terminal, so it works on a parked one too.
++const chatPane = k => k.address.slice(0, k.address.lastIndexOf("/") + 1) + k.labels["panechat.chat"];
++export function withChats(list, all = terminals()) {
++  const have = new Set(list.map(a => a.address));
++  const parked = all.filter(k => k.state === "live" && k.labels?.["panechat.chat"] && !have.has(k.address));
++  if (!parked.length) return list;
++  const out = [...list];
++  const ps = panes();
++  const at = new Map(ps.map((p, i) => [p.pane, i]));
++  const tabs = new Map(spaces().flatMap(s => (s.tabs ?? []).map(tab => [tab.id, { s, tab }])));
++  for (const k of parked) {
++    const i = at.get(chatPane(k)), p = ps[i], w = p && tabs.get(p.tab);
++    if (!w) continue;
++    const st = k.status === "error" ? "blocked" : k.status;
++    const a = { address: k.address, pane: p.pane, space: w.s.id, space_name: w.s.name, tab: p.tab, tab_index: w.tab.index,
++      tab_name: w.tab.name, status: ["working", "blocked", "done", "idle"].includes(st) ? st : "idle", since: k.status_ms ?? null,
++      app: k.report?.app ?? k.agent ?? null, program: k.program, title: k.title ?? "", pane_name: p.name ?? null,
++      seq: k.status_ms ?? 0, pinned: Boolean(k.labels?.["herdr.pinned"]), focused: Boolean(p.focused) };
++    // Before the first agent whose pane comes after the chat pane, so it keeps its place.
++    const j = out.findIndex(b => (at.get(b.pane) ?? -1) > i);
++    out.splice(j < 0 ? out.length : j, 0, a);
++  }
++  return out;
++}
+ const brandOf = a => BRANDS[a.app] ?? BRANDS[a.program?.key] ?? null;
+ const urgency = status => rank[status] ?? 0;
+ export const groupedBySpace = () => shared("agents.sort") === "grouped";
+@@ -153,7 +180,7 @@
+     catch { this.changed = {}; }
+     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
+ 
+-    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });
++    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && withChats(agents()).length) cx.notify(); });
+   }
+ 
+   restorePins(all) {
+@@ -323,7 +350,7 @@
+   rows(t, rail) {
+     const all = terminals();
+     if (this.persist) this.restorePins(all);
+-    const list = agents().map(agent => {
++    const list = withChats(agents(), all).map(agent => {
+       const request = this.pendingPins.get(agent.address);
+       if (!request?.visible) return agent;
+       if (request.accepted && agent.pinned === request.pinned) {
+--- a/main.js
++++ b/main.js
+@@ -9,7 +9,8 @@
+ import { View, div, svg } from "gpui-kit";
+ import { h_flex, v_flex } from "gpui-base";
+ import { agents, checking, layout, openOverlay, theme } from "herdr";
+-import { AgentList, groupedBySpace } from "./agents.js";
++// withChats(agents()) = agents() plus the ones parked in Chat view (core label panechat.chat).
++import { AgentList, groupedBySpace, withChats } from "./agents.js";
+ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, toggleSidebar } from "./sidebar.js";
+ 
+ const icon = (name, size) => svg(`mods/workspace-chrome/${name}.svg`).size(size).flex_none();
+@@ -28,7 +29,7 @@
+   // "Agents 12": the window has no status row to count them. Grouped by space, no
+   // "Needs you" group says how many need you, so the heading does.
+   title(t) {
+-    const list = agents();
++    const list = withChats(agents());
+     const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length : 0;
+     return h_flex().gap(6).items_center().child("Agents")
+       .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))
+@@ -47,7 +48,7 @@
+     return v_flex().size_full().min_h(0).text_size(13)
+       .when(!narrow, el => el.child(h_flex().h(30).flex_none().px(8).mx(8).mt(6).items_center().justify_between()
+         .text_size(11.5).font_medium().text_color(t.dim).child(this.title(t)).child(sort)))
+-      .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
++      .when(!narrow && withChats(agents()).length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+         .tooltip("Older versions and agents inside tmux may not report it.")
+         .child("Agents show up here once they report their status.")))
+       .child(v_flex().id("agents-pro-list").flex_1().min_h(0).px(narrow ? 0 : 8)

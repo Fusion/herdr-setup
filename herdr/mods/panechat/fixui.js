@@ -10,7 +10,8 @@ const SEEN = "panechat.fix.seen"; // the banner hides for this layout + todo: "N
 
 export const io = () => ({
   home: appHome(), fixes: `${appHome()}/mods/panechat`, read: (p) => readTextFile(p), write: (p, t, e) => writeTextFile(p, t, e),
-  patch: (file, patch) => exec("patch", ["-s", "-F0", "-N", "-r", "/dev/null", "-o", "-", file, patch]), // prints, writes nothing
+  // `part` is patch text (exec has no stdin, so sh pipes it in; both go as arguments, never as shell code).
+  patch: (file, part) => exec("sh", ["-c", 'printf "%s" "$1" | patch -s -F0 -N -r /dev/null -o - "$2"', "sh", part, file]), // prints, writes nothing
   run: (c, a) => run(c, a), sleep: (ms) => exec("sleep", [String(ms / 1000)]),
 });
 const sig = (todo) => `${shared("layout")}:${todo.map((t) => t.mod).join(",")}`;

@@ -21,8 +21,8 @@ const io = {
     if (read(p) !== expected) throw new Error(`stale write ${p}`);
     writeFileSync(p + ".tmp", text); renameSync(p + ".tmp", p);
   },
-  patch: async (file, patch) => {
-    const r = spawnSync("patch", ["-s", "-F0", "-N", "-r", "/dev/null", "-o", "-", file, patch], { encoding: "utf8" });
+  patch: async (file, part) => {
+    const r = spawnSync("patch", ["-s", "-F0", "-N", "-r", "/dev/null", "-o", "-", file], { input: part, encoding: "utf8" });
     return { code: r.status, stdout: r.stdout };
   },
   run: (cmd, a) => { if (cmd !== "mod.clone") throw new Error(cmd); cpSync(join(home, "mods", a.name), join(home, "mods", a.as), { recursive: true }); },
@@ -71,6 +71,15 @@ ok(knownOf("spaces-sidebar-x", '{"cloned_from":{"name":"spaces"}}') === "spaces-
 ok(knownOf("mytabs", '{"cloned_from":{"name":"tabs"}}') === "tabs", "a renamed clone is still known by cloned_from");
 // better-sidebar's fix lives in a subfolder file, not main.js.
 ok(todo.find((t) => t.key === "better-sidebar")?.file === "views/agents.js", "better-sidebar is fixed in views/agents.js");
+// agents-pro's fix spans two files (the list and the count/empty state): both get it, both are backed up.
+const ap = join(home, "mods", "agents-pro");
+ok(["agents.js", "main.js"].every((f) => read(join(ap, f))?.includes("withChats") && existsSync(join(ap, f + ".bak-panechat"))),
+  "agents-pro: agents.js and main.js both patched and backed up");
+// A two-file fix that doesn't fit one file writes neither.
+const apText = { a: read(join(ap, "agents.js.bak-panechat")), m: "// a newer agents-pro main\n" };
+writeFileSync(join(ap, "agents.js"), apText.a); writeFileSync(join(ap, "main.js"), apText.m);
+const apSkip = await fixAll(io, [{ mod: "agents-pro", key: "agents-pro", file: "agents.js", patch: join(here, "fix-agents-pro.patch"), shipped: false }], layoutPath, false);
+ok(!apSkip[0].ok && read(join(ap, "agents.js")) === apText.a && read(join(ap, "main.js")) === apText.m, `a half-fitting agents-pro is left as is: ${apSkip[0].why}`);
 // A version the fix doesn't fit is skipped, not forced.
 const odd = join(home, "mods", "filetree", "main.js");
 writeFileSync(odd, "// a newer filetree\n");
