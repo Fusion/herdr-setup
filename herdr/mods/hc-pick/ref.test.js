@@ -1,5 +1,18 @@
 import { test, expect } from "bun:test";
-import { refText, order, titleOf } from "./ref.js";
+import { refText, order, titleOf, chatOf } from "./ref.js";
+
+test("chatOf: parked terminal whose panechat.chat label names the pane, local and remote", () => {
+  const ts = [
+    { address: "t1", state: "live", labels: { "panechat.chat": "p9" } },
+    { address: "t2", state: "finished", labels: { "panechat.chat": "p4" } },
+    { address: "t3", state: "live", labels: { "panechat.chat": "p4" } },
+    { address: "box/t5", state: "live", labels: { "panechat.chat": "p4" } },
+    { address: "t6", state: "live", labels: { "panechat.chat": "" } },
+  ];
+  expect(chatOf("p4", ts)).toBe("t3");
+  expect(chatOf("box/p4", ts)).toBe("box/t5");
+  expect(chatOf("p7", ts)).toBe(null);
+});
 
 const spaces = [
   { name: "Work In Progress", tabs: [{ id: "tb1", name: "2" }] },

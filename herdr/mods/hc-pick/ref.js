@@ -55,6 +55,13 @@ export function refText(t, spaces = [], panes = []) {
   return parts.length ? `hc ${t.address} (${parts.join(", ")})` : `hc ${t.address}`;
 }
 
+// The agent shown in a panechat chat pane: the parked terminal whose core label panechat.chat names that pane.
+// Labels hold machine-local pane ids, so add the terminal's machine prefix (as the fix patches' chatPane()).
+export function chatOf(pane, terminals = []) {
+  const at = (k) => k.address.slice(0, k.address.lastIndexOf("/") + 1) + k.labels["panechat.chat"];
+  return terminals.find((k) => k.state === "live" && k.labels?.["panechat.chat"] && at(k) === pane)?.address ?? null;
+}
+
 // Live terminals only, agents first (by status, then claude-code, codex, hermes), then the rest.
 export function order(terminals, skip = []) {
   const rank = (t) => {

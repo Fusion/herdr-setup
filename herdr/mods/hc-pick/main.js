@@ -3,15 +3,21 @@
 // into the terminal that had focus (no Enter pressed), Esc closes.
 // Herdr has no "type text" command, so Enter goes through the clipboard:
 // pbcopy the text, terminal.paste, then put the old clipboard text back.
+// In panechat's Chat view the focused pane is a mod pane (no terminal): Enter writes the text to INSERT and runs
+// `panechat.insert-<addr>`, so that chat puts it at its reply box's cursor (never sent, clipboard untouched).
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { terminals, spaces, panes, focused, exec, run, theme, props, closeOverlay, checking, nextCommand } from "herdr";
-import { refText, order, agentOf, statusOf, whereOf, paneNameOf, titleOf } from "./ref.js";
+import { terminals, spaces, panes, focused, exec, run, theme, props, closeOverlay, checking, nextCommand, home } from "herdr";
+import { refText, order, agentOf, statusOf, whereOf, paneNameOf, titleOf, chatOf } from "./ref.js";
+
+const INSERT = `${home()}/Tmp/the-muse/data/panechat/insert.txt`;
 
 export default class HcPick extends View {
   init(_props, cx) {
-    this.target = focused()?.terminal ?? null; // where Enter will paste
+    const f = focused(), p = f?.pane && panes().find((x) => x.pane === f.pane);
+    this.chat = !f?.terminal && p?.mod === "panechat" ? chatOf(p.pane, terminals()) : null; // the agent a focused chat shows
+    this.target = f?.terminal ?? this.chat; // where Enter will paste
     this.filter = "";
     this.at = 0;
     this.busy = false;
@@ -57,6 +63,14 @@ export default class HcPick extends View {
     if (!r || this.busy) return;
     if (!this.target) return this.close();
     this.busy = true;
+    if (this.chat) return cx.spawn(async () => {
+      try {
+        await exec("sh", ["-c", 'mkdir -p "${2%/*}" && printf %s "$1" > "$2"', "sh", r.text, INSERT]);
+        run(`panechat.insert-${this.chat}`); // every chat hears it; only the one showing this.chat inserts
+      } finally {
+        this.close();
+      }
+    });
     cx.spawn(async (cx) => {
       try {
         // ponytail: only text clipboards are restored; an image on the clipboard is lost.
@@ -110,7 +124,7 @@ export default class HcPick extends View {
       })
       .child(h_flex().items_center()
         .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child("Insert an hc reference"))
-        .child(div().text_size(11).text_color(t.dim).child(this.target ? `into ${this.target} · Esc` : "no focused terminal · Esc")))
+        .child(div().text_size(11).text_color(t.dim).child(this.target ? `into ${this.target}${this.chat ? " (chat)" : ""} · Esc` : "no focused terminal · Esc")))
       .child(h_flex().h(36).flex_none().px(10).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
         .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground)))
       .child(div().text_size(11.5).text_color(t.dim).truncate().child(rows[this.at]?.text ?? "no terminals match"))
