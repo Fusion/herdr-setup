@@ -1,7 +1,16 @@
-# what: Agents Pro lists agents in Chat view (count, empty state and order too); clicking one focuses its chat
+# what: Agents Pro lists agents in Chat view (count, empty state and order too); clicking one focuses its chat; waiting rows get a soft glow
 # upstream: https://github.com/yitong-expj/herdr-agents-pro.git 916412401d89b8617b918913b822ff762b4658df mods/agents-pro
 --- a/agents.js
 +++ b/agents.js
+@@ -13,7 +13,7 @@
+ // 1.1: split out of a local sheet-side 0.1.20 clone. Agent icons now come from Herdr's own program
+ //      table (program.icon) on a brand-colored tile; no bundled brand logos.
+ 
+-import { div, image, svg } from "gpui-kit";
++import { div, image, svg, PathBuilder, Background } from "gpui-kit";
+ import { h_flex, v_flex } from "gpui-base";
+ import { agents, terminals, panes, focused, spaces, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
+ 
 @@ -23,15 +23,42 @@
  
  // Brand tile colors by agent app / program key. The glyph is always Herdr's own program icon, so every
@@ -48,7 +57,23 @@
  const brandOf = a => BRANDS[a.app] ?? BRANDS[a.program?.key] ?? null;
  const urgency = status => rank[status] ?? 0;
  export const groupedBySpace = () => shared("agents.sort") === "grouped";
-@@ -153,7 +180,7 @@
+@@ -97,6 +124,15 @@
+ const RING_FRAMES = Array.from({ length: RING_N }, (_, j) => RING_ALPHA.map((_, d) =>
+   Array.from({ length: RING_N }, (_, i) => ((i - j + RING_N) % RING_N) === d ? "●" : " ")));
+ 
++// Waiting rows glow: a wash in the theme's blocked colour, ~15% at the left edge fading to clear, breathing
++// once every 2 s (native opacity loop, no render). Left corners follow the row's 8 px rounding (rows are 46 high).
++// `window` here is herdr's window(), so the paint call goes through globalThis.
++// ponytail: the path is built for h(46) rows; rebuild it if the row height changes.
++const GLOW_PATH = PathBuilder.fill().move_to(8, 0).line_to("100%", 0).line_to("100%", 46).line_to(8, 46)
++  .arc_to(8, 8, 0, false, true, 0, 38).line_to(0, 8).arc_to(8, 8, 0, false, true, 8, 0).close().build();
++const glow = c => globalThis.window.paint_path(GLOW_PATH, Background.linear_gradient(90, c.slice(0, 7) + "26", c.slice(0, 7) + "00"))
++  .absolute().top(0).left(0).size_full().loop("opacity", { from: 0.45, to: 1, period: 2000 });
++
+ function mark(_t, status, compact = false) {
+   const k = compact ? 0.7 : 1;
+   const box = Math.round(22 * k);
+@@ -153,7 +189,7 @@
      catch { this.changed = {}; }
      if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
  
@@ -57,7 +82,16 @@
    }
  
    restorePins(all) {
-@@ -323,7 +350,7 @@
+@@ -269,7 +305,7 @@
+       .child(pic ?? div().text_size(11).text_color(t.dim).child((a.program?.name ?? "?").slice(0, 1)))
+       .when(members.length > 0 && !forced, icon => icon.on_click(toggle));
+     return h_flex().id(`agent-${a.address}`).h(46).px(8).gap(9).rounded(8).flex_none().items_center()
+-      .when(a.status === "blocked", el => el.bg(PB.blocked + "24"))
++      .when(a.status === "blocked", el => el.relative().bg(PB.blocked + "24").child(glow(t.blocked)))
+       .when(a.focused, el => el.bg(t.selected))
+       .hover(s => s.bg(t.hover)).cursor_pointer()
+       .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
+@@ -323,7 +359,7 @@
    rows(t, rail) {
      const all = terminals();
      if (this.persist) this.restorePins(all);

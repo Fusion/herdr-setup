@@ -18,7 +18,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, ScrollHandle, Textarea, TextareaState } from "gpui-base";
-import { exec, hc, props, theme, settings, checking, window, readTextFile, appHome, home, nextCommand, shared, setShared } from "herdr";
+import { exec, hc, props, theme, settings, checking, window, readTextFile, appHome, home, nextCommand, shared, setShared, focused, terminals } from "herdr";
 import { newState, feed, applyCodex, feedHermes, optimistic, settle } from "./rows.js";
 import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERMES_APPROVE, promptOnScreen, questionFrom,
   slashQuery, argQuery, matchCommands, matchModels, screenNote, modelArgs, modelOnScreen, withFiles,
@@ -62,6 +62,12 @@ const PASTES = `${home()}/Tmp/the-muse/data/panechat/pastes`;
 const base = (p) => p.split("/").pop();
 const CLAUDE = "#D97757"; // Claude's orange (its spinner and working word); the one colour not from the theme
 const DIFF_LINES = 12; // a diff card's lines before "… N more lines"
+// The reply box's glow: Herdr's shadows take no colour, so three faint rings sit just outside the box's own
+// border (absolute, so the box keeps its size). Accent while it has focus, t.working (breathing, 2 s) while the
+// agent works. Alphas fade outward: 25% / 13% / 6%.
+const halo = (c, pulse) => [[1, "40"], [3, "22"], [5, "10"]].map(([d, a]) => div().absolute()
+  .top(-d).left(-d).right(-d).bottom(-d).rounded(14 + d).border(d === 1 ? 1 : 2).border_color(c.slice(0, 7) + a)
+  .when(pulse, (el) => el.loop("opacity", { from: 0.4, to: 1, period: 2000 })));
 // Card 5c. Image paste: the app API reads only text from the clipboard, so clip.applescript (osascript,
 // «class PNGf») saves the clipboard image into PASTES. If that fails, a disabled chip says why.
 // Card 5b. Claude's `/model <v>` also saves <v> as the default for new sessions (~/.claude/settings.json).
@@ -121,6 +127,8 @@ export default class PaneChat extends View {
   makeReply() {
     this.reply = TextareaState.new({ placeholder: `Ask ${this.agentName()} — / commands · @ files`, rows: 1 });
     this.reply.set_auto_grow(1, 6);
+    this.reply.on("focus", (_e, cx) => { this.boxFocus = true; cx.notify(); }); // the box glows while it has the keyboard
+    this.reply.on("blur", (_e, cx) => { this.boxFocus = false; cx.notify(); });
     this.reply.on("paste_other", (_e, cx) => cx.spawn(async (cx) => { await this.paste(); cx.notify(); }));
     this.reply.on("change", (_e, cx) => { if (this.onText() || !this.reply.value() !== this.empty) cx.notify(); }); // re-key / redraw the picker
     this.reply.on("submit", (e, cx) => {
@@ -158,6 +166,7 @@ export default class PaneChat extends View {
         else if (verb === "model") await this.switchModel(this.cmds?.models?.[Number(arg) - 1]);
         else if (c === "mode") await this.cycleMode();
         else if (verb === "fix") {} // the fix dialog's (fixui.js)
+        else if (c === "focus" || (verb === "focus" && arg === props()?.for)) { this.reply?.focus(); } // pane.go, a closed popup (native, unscoped: only the focused copy gets it), or hc-pick's scoped focus-<addr>
         else if (verb === "fold") { // Worked line n from the top (from 1), as if clicked; script.json {for} scopes it
           const s = JSON.parse(await readTextFile(SCRIPT)), f = fold(this.state.rows, Date.now(), this.working).filter((r) => r.k === "fold" && !r.running)[Number(arg) - 1];
           if ((!s.for || s.for === props()?.for) && f) { this.opened ??= new Set(); this.opened.has(f.id) ? this.opened.delete(f.id) : this.opened.add(f.id); }
@@ -739,6 +748,13 @@ export default class PaneChat extends View {
   render(cx) {
     const t = theme();
     if (this.fix) return this.fix.render(t, (...a) => this.button(...a));
+    // pane.focus (sidebar / Agents Pro clicks, agent.next) sends no "focus": put the keyboard in the box when this
+    // copy's pane BECOMES focused, once per change, so clicks and selections in the feed while focused still work.
+    // This copy's pane = the panechat.chat label on its parked terminal (machine-local id, as hc-pick ref.js chatOf).
+    const addr = props()?.for ?? "", mine = terminals().find((k) => k.address === addr)?.labels?.["panechat.chat"];
+    const on = Boolean(mine) && focused()?.pane === addr.slice(0, addr.lastIndexOf("/") + 1) + mine;
+    if (on && !this.paneOn) this.reply?.focus();
+    this.paneOn = on && Boolean(this.reply); // no box yet: try again on the next render
     const rows = fold(withSent(this.state.rows, this.sentRows), Date.now(), this.working), fixBanner = banner(this, t, (...a) => this.button(...a));
     return v_flex().id("panechat-root").size_full().bg(t.background).text_size(13)
       .on_drop((e, cx) => { this.drop(e.paths); cx.notify(); })
@@ -776,6 +792,7 @@ export default class PaneChat extends View {
         .when(Boolean(this.note), (el) => el.child(div().px(14).text_size(11) // "not sent" and other notes stay visible
           .text_color(/^not sent|not sent;|nothing sent|failed/i.test(this.note) ? t.blocked : this.queue.length ? t.working : t.dim).child(this.note)))
         .child(v_flex().id("pc-box").w_full().gap(8).px(14).pt(10).pb(8).rounded(14).bg(t.raised).border(1).border_color(t.border).shadow_lg()
+          .relative().when(Boolean(this.working || this.boxFocus), (el) => el.children(halo(this.working ? t.working : t.accent, this.working)))
           .when((this.empty = !this.reply.value()), (el) => el.key_context(EMPTY_CTX)) // Esc and ↑ are ours only while empty
           .when(Boolean(this.pick), (el) => el.key_context(SLASH_CTX)) // ↑↓ Tab Esc drive the picker while it shows
           .on_action(SLASH.up, (_e, cx) => { this.sel = (this.sel + this.pick.rows.length - 1) % this.pick.rows.length; cx.notify(); })

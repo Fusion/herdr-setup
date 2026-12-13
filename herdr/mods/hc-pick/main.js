@@ -43,6 +43,7 @@ export default class HcPick extends View {
 
   close() {
     closeOverlay(props().overlay);
+    if (this.chat) run(`panechat.focus-${this.chat}`); // Herdr re-focuses a chat only if pane.go put it there: give its box the keyboard back
   }
 
   rows() {
