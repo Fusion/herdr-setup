@@ -13,3 +13,7 @@ The built-in command tables in `cmds.py` (the name, description, argument hint a
 ## Lucide icon
 
 `fork.svg` is the Lucide `git-branch` icon, copied from `../better-sidebar/icons/git-branch.svg`. Licence: ISC, "Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022."
+
+## Over9k (over9k-chat)
+
+Three parts of `main.js` are adapted from Over9k's `over9k-chat` mod at commit 2fde4a4: the Claude working line (`spinner()`, with Claude Code's glyph frames in a fixed-size box and its orange `#D97757`), the shimmering working word (`shimmer()`), and the look of the diff card (`diffCard()`, a rounded card with a file header and faint red and green rows in the mono font). The code was copied by hand and changed to use panechat's theme colours and rows. `spinnerOf()` in `rows.js`, which reads Claude Code's verb and token count off its spinner line, is adapted from over9k-chat's `readScreen()` (`main.js` lines 60-67) and `working()` (lines 1052-1057). Licence: MIT, "Copyright (c) 2026 the Over9k authors".

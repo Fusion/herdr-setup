@@ -307,6 +307,17 @@ export function feedHermes(state, rows) {
 // last one, while `running`) folds thinking and tools only and shows its newest call under the line. Answers,
 // compaction dividers and notes never fold. secs: from the turn's first row ts to its last (or `now` while running).
 const FOLDS = new Set(["thinking", "tools", "assistant"]);
+// Claude Code's spinner line off a screen read: the last "✻ Tinkering… (1m 12s · ↓ 6.8k tokens · esc to interrupt)"
+// → { what: "Tinkering…", facts: "1m 12s · ↓ 6.8k tokens" }, or null. Needs the timer, so an idle screen gives
+// null, and Codex's "• Working (12s • esc to interrupt)" (its own glyph) is skipped. Adapted from Over9k's
+// over9k-chat readScreen() and working() (MIT).
+const SPIN = /^\s*[·✢✳✶✻✽*]\s+(\S.*?)\s*\(([^()]*\b\d+s\b[^()]*)\)\s*$/;
+export function spinnerOf(text) {
+  const lines = (text ?? "").split("\n").map((l) => l.replace(/^\s*[│┃]\s?|\s?[│┃]\s*$/g, ""));
+  const m = lines.reverse().map((l) => SPIN.exec(l)).find(Boolean);
+  return m ? { what: m[1], facts: m[2].split(/\s*·\s*/).filter((x) => x && !/esc to interrupt/.test(x)).join(" · ") } : null;
+}
+
 export const took = (ms) => { if (ms === null || !Number.isFinite(ms)) return ""; const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };
 
 export function fold(rows, now, running) {
@@ -331,14 +342,18 @@ export function fold(rows, now, running) {
   return out;
 }
 
-// The status row over the reply box while a turn runs (folded rows from fold()): the newest tool call, its elapsed
-// time while it still runs (only when its start is logged), and the turn time. null when no turn runs.
-export function status(rows, now) {
-  const f = rows.find((r) => r.k === "fold" && r.running);
-  if (!f) return null;
-  const call = f.rows.filter((r) => r.k === "tools").at(-1)?.calls.at(-1) ?? null;
-  return { tool: call ? [call.name, call.summary].filter(Boolean).join(" ") : null,
-    toolMs: call && !call.done && typeof call.ts === "number" ? now - call.ts : null, turnMs: f.ms };
+// A diff card's header counts: lines added and removed, from diffOf/patchDiff/udiff lines ("+x", "-y", " z").
+export const diffCount = (lines) => ({ add: (lines ?? []).filter((l) => l[0] === "+").length, del: (lines ?? []).filter((l) => l[0] === "-").length });
+
+// A done fold's tail: "4 steps · Read notes.txt, Bash ls -la" (step count from the folded calls, then the first two
+// calls, a path shown as its file name), cut to `max` chars so the line stays one line. "" when nothing was called.
+export function foldSummary(f, max = 80) {
+  const calls = (f?.rows ?? []).filter((r) => r.k === "tools").flatMap((r) => r.calls);
+  if (!calls.length) return "";
+  const said = (c) => [c.name, /^[~/.]\S*\/\S+$/.test(c.summary ?? "") ? c.summary.split("/").pop() : c.summary]
+    .filter((x, i) => x && (i === 0 || x !== c.name)).join(" ");
+  const text = `${calls.length} step${calls.length === 1 ? "" : "s"} · ${calls.slice(0, 2).map(said).join(", ")}`;
+  return text.length > max ? text.slice(0, max - 1).trimEnd() + "…" : text;
 }
 
 // Sent bubbles go where they were sent (by ts), not after everything: a Hermes prompt reaches state.db only when its

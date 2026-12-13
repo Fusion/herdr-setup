@@ -13,6 +13,8 @@
 // question card, anything else stays in the box with a note. Hermes pickers (clarify + approval) are read off
 // the screen and answered with arrows + enter. `panechat.submit` sends script.json {text} as if typed.
 // Scripts: `herdr-app do panechat.approve-once|approve-always|approve-deny` and `panechat.answer-<n>` (n from 1).
+// `panechat.insert-<addr>`: the chat showing <addr> puts the text of ~/Tmp/the-muse/data/panechat/insert.txt at its
+// reply box's cursor or selection (hc-pick in Chat view). It never sends.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, ScrollHandle, Textarea, TextareaState } from "gpui-base";
@@ -23,7 +25,7 @@ import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERME
   cancelArgs, lastPrompt, resendPlan, pickerRows, completion, modelFromLog,
   MODE_KEY, modeOnScreen, shortCwd, rewindSelected, samePrompt, rewindChoice } from "./keys.js";
 import { newUsage, addClaude, addCodex, usageView, money, tokens, meters, grouped } from "./usage.js";
-import { apply, nextPrompt, fold, took, withSent, status } from "./rows.js";
+import { apply, nextPrompt, fold, took, withSent, diffCount, foldSummary, spinnerOf } from "./rows.js";
 import { keyHints } from "./keys.js";
 import { FixDialog, banner, bannerInit } from "./fixui.js"; // "Fix sidebar for Chat view": opened with no `for`
 
@@ -55,8 +57,11 @@ const pause = (s) => exec("sleep", [String(s)]);
 const SLASH_CTX = "PanechatSlash", SLASH = { up: "panechat_slash_up", down: "panechat_slash_down", tab: "panechat_slash_tab", esc: "panechat_slash_esc" };
 const ROWS = 8, CMDS_MS = 30000, MODEL_MS = 8000;
 const SCRIPT = `${home()}/Tmp/the-muse/data/panechat/script.json`;
+const INSERT = `${home()}/Tmp/the-muse/data/panechat/insert.txt`;
 const PASTES = `${home()}/Tmp/the-muse/data/panechat/pastes`;
 const base = (p) => p.split("/").pop();
+const CLAUDE = "#D97757"; // Claude's orange (its spinner and working word); the one colour not from the theme
+const DIFF_LINES = 12; // a diff card's lines before "… N more lines"
 // Card 5c. Image paste: the app API reads only text from the clipboard, so clip.applescript (osascript,
 // «class PNGf») saves the clipboard image into PASTES. If that fails, a disabled chip says why.
 // Card 5b. Claude's `/model <v>` also saves <v> as the default for new sessions (~/.claude/settings.json).
@@ -141,6 +146,9 @@ export default class PaneChat extends View {
           await (edit ? this.resend(text, edit) : this.send(text));
         }
         else if (verb === "stop") { if (c === "stop" || arg === props()?.for) await this.stop(); } // every copy hears it
+        else if (verb === "insert") { // every copy hears it: only the chat for <addr> inserts (at the cursor/selection)
+          if (arg === props()?.for && this.reply) { this.reply.replace(await readTextFile(INSERT)); this.reply.focus(); this.onText(); }
+        }
         else if (c === "up") await this.up();
         else if (c === "script") { this.reply?.set_value(JSON.parse(await readTextFile(SCRIPT)).text); this.onText(); } // as if typed
         else if (c === "drop") this.drop(JSON.parse(await readTextFile(SCRIPT)).files); // as if dropped on the view
@@ -182,6 +190,7 @@ export default class PaneChat extends View {
     if (!harness) throw new Error(`${t.foreground.name ?? "this program"} is not Claude Code, Codex or Hermes`);
     this.agent = { harness, pid: t.foreground.pid }; // what a reply must still find there
     this.working = t.status?.state === "working"; // Esc stops only then
+    if (!this.working) this.spin = null; // the turn ended: never show a stale verb
     this.cwd = shortCwd(t.cwd, addr.includes("/") ? null : home());
     this.title = t.title ?? null; // the terminal title (Claude's session title); Hermes' comes from its sessions row
     await this.prompt(addr, harness, t.status);
@@ -193,6 +202,7 @@ export default class PaneChat extends View {
       const text = JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text;
       const m = modelOnScreen(harness, text), mode = modeOnScreen(harness, text);
       if (m !== this.screenModel || mode !== this.mode) { this.screenModel = m; this.mode = mode; this.pendingChanged = true; }
+      this.spin = harness === "claude" && this.working ? spinnerOf(text) : null; // Claude's own verb and tokens, same read
     }
     const r = await exec("python3", ["-c", this.src, harness, String(t.foreground.pid), String(this.cursor)], { on, timeout: 30000 });
     const d = JSON.parse(r.stdout || "{}");
@@ -613,11 +623,55 @@ export default class PaneChat extends View {
     return div().text_color(c.error ? t.blocked : t.done).font_semibold().child(c.error ? "✗" : "✓");
   }
 
+  // Herdr's spinner; for Claude, Claude Code's own glyphs out and back in a fixed box, so the line doesn't shift
+  // (adapted from Over9k's over9k-chat working(), MIT; see THIRD_PARTY_NOTICES.md).
+  spinner(t, size = 11) {
+    if (this.agent?.harness !== "claude") return svg("mods/workspace-chrome/spinner.svg").size(size).text_color(t.working).spin(900);
+    return div().w(size + 4).h(size + 6).flex_none().flex().items_center().justify_center().text_size(size + 3).text_color(CLAUDE)
+      .frames(["·", "✢", "✳", "✶", "✻", "✽", "✽", "✻", "✶", "✳", "✢", "·"], 110);
+  }
+
+  // The working word in Claude's orange with a light sweeping across it, three letters at a time: a copy of each
+  // letter on top shows while the sweep passes; one clock drives every copy (mono font, so the copies line up).
+  // Adapted from Over9k's over9k-chat shimmer() (MIT), the sweep in the theme's foreground.
+  shimmer(t, word) {
+    const chars = [...word], n = chars.length + 6;
+    const cell = (c, j) => div().relative().flex_none()
+      .child(div().text_color(CLAUDE).child(c === " " ? "\u00a0" : c))
+      .child(div().absolute().top(0).left(0).text_color(t.foreground)
+        .frames(Array.from({ length: n }, (_, k) => (Math.abs(j - (k - 3)) <= 1 ? c : "\u00a0")), 70));
+    return h_flex().flex_none().font_family(settings().font_family).children(chars.map(cell));
+  }
+
+  // An edit as a card (Over9k's file card look): file name, +N −M, then its lines on faint green/red, mono.
+  // DIFF_LINES shown; a click on "… N more lines" shows the rest.
+  diffCard(t, c) {
+    const id = `diff-${c.id}`, all = this.opened?.has(id), n = diffCount(c.diff), mono = settings().font_family;
+    const shown = all ? c.diff : c.diff.slice(0, DIFF_LINES);
+    return v_flex().id(id).rounded(10).border(1).border_color(t.border).bg(t.raised).overflow_hidden()
+      .child(h_flex().gap(8).items_center().px(10).py(6).border_b(1).border_color(t.border).text_size(11.5)
+        .child(div().flex_none().child(this.mark(t, c)))
+        .child(div().flex_none().font_semibold().text_color(t.foreground).child(base(c.summary || c.name)))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).font_family(mono).child(c.summary && c.summary !== base(c.summary) ? c.summary : ""))
+        .child(div().flex_none().font_family(mono).text_color(t.done).child(`+${n.add}`))
+        .child(div().flex_none().font_family(mono).text_color(t.blocked).child(`−${n.del}`)))
+      .child(v_flex().py(4).font_family(mono).text_size(11).line_height("16px").children(shown.map((l) =>
+        div().px(10).truncate()
+          .when(l[0] === "+", (el) => el.bg(t.done + "1f").text_color(t.foreground))
+          .when(l[0] === "-", (el) => el.bg(t.blocked + "1f").text_color(t.muted ?? t.dim))
+          .when(l[0] !== "+" && l[0] !== "-", (el) => el.text_color(t.dim))
+          .child(l || " "))))
+      .when(c.diff.length > DIFF_LINES, (el) => el.child(div().id(`${id}-more`).px(10).pb(6).text_size(11).text_color(t.dim)
+        .cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.opened ??= new Set(); all ? this.opened.delete(id) : this.opened.add(id); cx.notify(); })
+        .child(all ? "Show fewer lines" : `… ${c.diff.length - DIFF_LINES} more lines`)));
+  }
+
   call(t, c) {
-    const mono = settings().font_family;
+    const mono = settings().font_family; // the terminal font (JetBrains Mono by default): monospace
     const tone = !c.done ? t.working : c.error ? t.blocked : t.done;
     const exit = c.exit !== null && c.exit !== undefined ? `exit ${c.exit}` : null;
-    const diff = c.diff?.slice(0, 12);
+    if (c.diff?.length && !c.plain) return this.diffCard(t, c);
     if (c.plain) return v_flex().gap(4).px(12).py(8).rounded(10).bg(t.raised).border(1).border_color(t.border)
       .child(h_flex().gap(8).items_center().text_size(12).child(div().flex_none().child(this.mark(t, c)))
         .child(div().flex_1().font_semibold().text_color(t.accent ?? t.foreground).child(c.name)))
@@ -628,10 +682,7 @@ export default class PaneChat extends View {
         .child(div().flex_none().font_semibold().text_color(t.foreground).child(c.name))
         .child(div().flex_1().truncate().text_color(t.dim).font_family(mono).child(c.summary))
         .when(Boolean(exit), (el) => el.child(div().flex_none().px(5).rounded(4).text_size(10.5).bg(tone + "26").text_color(tone).child(exit))))
-      .when(Boolean(diff?.length), (el) => el.child(v_flex().font_family(mono).text_size(11).children(
-        diff.map((l) => div().truncate().text_color(l[0] === "+" ? t.done : l[0] === "-" ? t.blocked : t.dim).child(l || " "))
-          .concat(c.diff.length > 12 ? [div().text_color(t.dim).child(`… ${c.diff.length - 12} more lines`)] : []))))
-      .when(c.error && !diff && Boolean(c.output), (el) => el.child(div().font_family(mono).text_size(11).text_color(t.blocked).child(c.output.split("\n").slice(0, 4).join("\n"))));
+      .when(c.error && Boolean(c.output), (el) => el.child(div().font_family(mono).text_size(11).text_color(t.blocked).child(c.output.split("\n").slice(0, 4).join("\n"))));
   }
 
   row(t, r) {
@@ -658,11 +709,17 @@ export default class PaneChat extends View {
   // Tern look: a turn's thinking and tool cards as one line, "Working for Ns" while it runs, "Worked for Ns ›" after
   // (rows.js fold). A finished one opens and closes on click; open, it lists the folded rows under the line.
   folded(t, f) {
-    const open = !f.running && this.opened?.has(f.id), time = took(f.ms);
+    const open = !f.running && this.opened?.has(f.id), time = took(f.ms), what = f.running ? "" : foldSummary(f);
+    const claude = f.running && this.agent?.harness === "claude"; // Claude: its glyph spinner, then the shimmering word
     const line = h_flex().id(`pc-${f.id}`).gap(6).items_center().pb(6).border_b(1).border_color(t.border).text_size(12.5).text_color(t.dim)
-      .child(div().child(`${f.running ? "Working" : "Worked"}${time ? ` for ${time}` : ""}`))
-      .when(f.running, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900)))
-      .when(!f.running, (el) => el.child(div().child(open ? "⌄" : "›")).cursor_pointer().hover((s) => s.text_color(t.foreground))
+      // Verb and tokens come off the 8 s screen read (this.spin); the time is our own counter, so it never jumps.
+      .when(claude, (el) => el.child(this.spinner(t)).child(this.shimmer(t, this.spin?.what || "Working"))
+        .child(div().flex_shrink(1).min_w(0).truncate()
+          .child([time, ...(this.spin?.facts ?? "").split(" · ").filter((x) => /tokens/.test(x))].filter(Boolean).join(" · "))))
+      .when(!claude, (el) => el.child(div().flex_none().child(`${f.running ? "Working" : "Worked"}${time ? ` for ${time}` : ""}`)))
+      .when(Boolean(what), (el) => el.child(div().flex_shrink(1).min_w(0).truncate().child(`· ${what}`)))
+      .when(f.running && !claude, (el) => el.child(this.spinner(t)))
+      .when(!f.running, (el) => el.child(div().flex_none().child(open ? "⌄" : "›")).cursor_pointer().hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => { this.opened ??= new Set(); this.opened.has(f.id) ? this.opened.delete(f.id) : this.opened.add(f.id); cx.notify(); }));
     return v_flex().gap(10).child(line).when(open, (el) => el.children(f.rows.map((r) => this.row(t, r))));
   }
@@ -682,7 +739,7 @@ export default class PaneChat extends View {
   render(cx) {
     const t = theme();
     if (this.fix) return this.fix.render(t, (...a) => this.button(...a));
-    const rows = fold(withSent(this.state.rows, this.sentRows), Date.now(), this.working), st = status(rows, Date.now()), fixBanner = banner(this, t, (...a) => this.button(...a));
+    const rows = fold(withSent(this.state.rows, this.sentRows), Date.now(), this.working), fixBanner = banner(this, t, (...a) => this.button(...a));
     return v_flex().id("panechat-root").size_full().bg(t.background).text_size(13)
       .on_drop((e, cx) => { this.drop(e.paths); cx.notify(); })
       .when(Boolean(fixBanner), (el) => el.child(fixBanner))
@@ -716,11 +773,6 @@ export default class PaneChat extends View {
             .child(div().id(`pc-unattach-${i}`).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.blocked)).child("×")
               .on_click((_e, cx) => { this.files.splice(i, 1); cx.notify(); }))))
           .when(Boolean(this.pasteOff), (el) => el.child(this.button(t, "pc-paste-off", "image paste off", t.dim, true, this.pasteOff, null)))))
-        .when(Boolean(st), (el) => el.child(h_flex().id("pc-status").gap(8).px(14).items_center().text_size(11.5).text_color(t.dim) // Tern: over the box while working
-          .child(svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900))
-          .child(div().flex_shrink(1).max_w(360).truncate().child(st.tool ?? "Thinking…"))
-          .when(st.toolMs !== null, (el) => el.child(div().flex_none().pl(8).border_l(1).border_color(t.border).text_color(t.foreground).child(took(st.toolMs))))
-          .when(st.turnMs !== null, (el) => el.child(div().flex_none().pl(8).border_l(1).border_color(t.border).child(`turn ${took(st.turnMs)}`)))))
         .when(Boolean(this.note), (el) => el.child(div().px(14).text_size(11) // "not sent" and other notes stay visible
           .text_color(/^not sent|not sent;|nothing sent|failed/i.test(this.note) ? t.blocked : this.queue.length ? t.working : t.dim).child(this.note)))
         .child(v_flex().id("pc-box").w_full().gap(8).px(14).pt(10).pb(8).rounded(14).bg(t.raised).border(1).border_color(t.border).shadow_lg()
