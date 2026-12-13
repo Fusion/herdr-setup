@@ -25,7 +25,7 @@ import { replyArgs, mustQueue, blockedReply, approveArgs, approvalChoices, HERME
   cancelArgs, lastPrompt, resendPlan, pickerRows, completion, modelFromLog,
   MODE_KEY, modeOnScreen, shortCwd, rewindSelected, samePrompt, rewindChoice } from "./keys.js";
 import { newUsage, addClaude, addCodex, usageView, money, tokens, meters, grouped } from "./usage.js";
-import { apply, nextPrompt, fold, took, withSent, diffCount, foldSummary, spinnerOf } from "./rows.js";
+import { apply, nextPrompt, fold, took, withSent, diffCount, foldSummary, spinnerOf, hardBreaks } from "./rows.js";
 import { keyHints } from "./keys.js";
 import { FixDialog, banner, bannerInit } from "./fixui.js"; // "Fix sidebar for Chat view": opened with no `for`
 
@@ -698,7 +698,7 @@ export default class PaneChat extends View {
     if (r.k === "user")
       return h_flex().justify_end().child(div().max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
         .when(Boolean(r.pending), (el) => el.opacity(0.55)) // sent, not in the agent's log yet
-        .child(TextView.markdown(`u-${r.id}`, r.text).selectable(true))); // markdown like replies; the bubble is max 70%
+        .child(TextView.markdown(`u-${r.id}`, hardBreaks(r.text)).selectable(true))); // markdown like replies; the bubble is max 70%
     if (r.k === "answer") // the user's pick on an agent's question (rows.js answered): dim question, bold answer
       return h_flex().justify_end().child(v_flex().gap(2).max_w("70%").px(14).py(8).rounded(14).bg(t.selected).text_color(t.foreground)
         .children(r.pairs.flatMap((p, i) => [div().when(i > 0, (el) => el.mt(4)).text_size(11.5).text_color(t.dim).child(p.q),

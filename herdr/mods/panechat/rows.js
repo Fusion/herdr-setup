@@ -384,3 +384,13 @@ export function settle(rows, waiting, now, busy = false) {
     return !hit;
   });
 }
+
+// A user bubble is drawn as markdown, where a lone newline is a space: typed line breaks would vanish.
+// Each newline outside a ``` fence becomes a markdown hard break ("  \n"); fenced code is left as typed.
+export function hardBreaks(text) {
+  let fence = false;
+  return String(text ?? "").split("\n").map((l, i, all) => {
+    if (/^\s*```/.test(l)) fence = !fence;
+    return fence || i === all.length - 1 || /^\s*```/.test(l) ? l : l + "  ";
+  }).join("\n");
+}
