@@ -62,7 +62,23 @@ export function questionFrom(harness, address, text) {
   const seen = new Map(); // a redrawn list repeats; keep the last copy of each number
   for (const m of screen.matchAll(/^[\s│]*[❯›>]?\s*(\d)\.\s+(.+?)\s*│?$/gm)) seen.set(m[1], m[2]);
   if (!seen.size) return null;
-  return { choices: [...seen].map(([n, label]) => ({ label, args: ["keys", address, n] })) };
+  const choices = [...seen].map(([n, label]) => ({ label, args: ["keys", address, n] }));
+  return harness === "claude" ? { ...claudeAsk(screen), choices } : { choices };
+}
+
+// Claude's AskUserQuestion screen (fixtures/claude-multi-ask.txt): a tab bar "Ask  Colour   Fruit   Submit",
+// a blank line, the current question, then "❯ 1. ...". status.msg keeps the FIRST question for the whole
+// set, so the text is read here. text = the lines above the last "1." up to a blank or rule line.
+// of = question tabs in the bar. n: the bar marks the current tab only by colour, which `hc read` drops,
+// so n stays null until the screen shows it as text (never guessed from the labels).
+function claudeAsk(screen) {
+  const lines = screen.split("\n");
+  const at = lines.findLastIndex((l) => /^[\s│]*[❯›>]?\s*1\.\s/.test(l));
+  const text = [];
+  for (let i = at - 1; i >= 0 && lines[i].trim() && !/^[\s─]+$/.test(lines[i]); i--) text.unshift(lines[i].trim());
+  const bar = lines.map((l) => l.match(/^\s*Ask {2,}(.+?) {2,}Submit\s*$/)).findLast(Boolean);
+  const tabs = bar ? bar[1].split(/ {2,}/) : [];
+  return { text: text.join(" ") || null, n: null, of: tabs.length > 1 ? tabs.length : null };
 }
 
 // Hermes CLI boxed picker: clarify ("│   ❯ 1. red (Recommended) │" … "↑/↓ to select, Enter to lock", t10g card 4c)

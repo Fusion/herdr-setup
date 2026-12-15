@@ -278,6 +278,9 @@ export default class PaneChat extends View {
     let next = null;
     if (kind === "permission" || kind === "question") {
       const text = JSON.parse((await hc(["read", addr, "--json"])).stdout || "{}").text;
+      // hc can say blocked/permission for a moment while the harness auto-approves: show the card only when
+      // the prompt is really on screen (the same check approve() makes before any key).
+      if (kind === "permission" && !promptOnScreen(harness, text)) { this.pendingChanged = this.pending != null; this.pending = null; return; }
       next = { kind, msg: status.msg ?? "", harness, question: kind === "question" ? questionFrom(harness, addr, text) : null,
         approvals: kind === "permission" ? approvalChoices(harness, addr, text) : null };
     }
@@ -588,10 +591,12 @@ export default class PaneChat extends View {
   }
 
   card(t) {
-    const p = this.pending, h = p.harness;
+    const p = this.pending, h = p.harness, q = p.question;
+    const head = p.kind === "permission" ? "Needs your approval" : q?.n && q?.of ? `Question ${q.n} of ${q.of}` : "Question";
+    const msg = q?.text || p.msg; // Claude's status.msg stays on the first of several questions; the screen has the current one
     const box = v_flex().gap(6).mx(14).my(6).px(10).py(8).rounded(8).bg(t.raised).border(1).border_color(t.blocked)
-      .child(div().text_size(11).font_semibold().text_color(t.blocked).child(p.kind === "permission" ? "Needs your approval" : "Question"))
-      .when(Boolean(p.msg), (el) => el.child(div().text_size(12).text_color(t.foreground).child(p.msg)));
+      .child(div().text_size(11).font_semibold().text_color(t.blocked).child(head))
+      .when(Boolean(msg), (el) => el.child(div().text_size(12).text_color(t.foreground).child(msg)));
     if (p.kind === "permission") {
       const k = p.approvals ?? {}; // read off the screen for Hermes: its rows differ per command
       const b = (a, label, tone) => this.button(t, `pc-${a}`, label, tone, !k[a],
